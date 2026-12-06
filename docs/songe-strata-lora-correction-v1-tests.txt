@@ -1,0 +1,175 @@
+Songe STRATA LoRA correction v1 - test report
+Source: songe_strata.tar.gz, commit cb993f1f1d2cbe4064eaab8373b5a8bbe8314d4a
+Patch application and reverse check on separately extracted original tree: PASS
+git diff --check: PASS
+Native integration tool: existing compiled STRATA lora_gguf_patch with hardening v1.
+GGUF Python dependency for these checks: bundled STRATA gguf-py.
+
+Focused integration tests (including real C++ folds):
+....................................                                     [100%]
+=============================== warnings summary ===============================
+../../../opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428
+  /opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428: PytestConfigWarning: Unknown config option: timeout
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+36 passed, 1 warning in 2.15s
+
+Broader regression suite, patched archive:
+..................................................................F....F [ 82%]
+FF...FF..F.....                                                          [100%]
+=================================== FAILURES ===================================
+__________________ test_real_peft_merge_matches_adapter_model __________________
+tests/test_artifacts.py:339: in test_real_peft_merge_matches_adapter_model
+    from transformers import AutoModelForCausalLM
+E   ModuleNotFoundError: No module named 'transformers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[linux] ________
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[darwin] _______
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[win32] ________
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+__________________ test_discovery_servers_and_local_hub_cache __________________
+tests/test_model_discovery.py:147: in test_discovery_servers_and_local_hub_cache
+    model = tiny_model(tmp_path / "model", "qwen2")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+________ test_trainable_base_passthrough_and_disk_checked_before_child _________
+tests/test_model_discovery.py:222: in test_trainable_base_passthrough_and_disk_checked_before_child
+    folder = tiny_model(tmp_path / "safe")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+______ test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read ______
+tests/test_model_discovery.py:286: in test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read
+    info = read_gguf(path)
+           ^^^^^^^^^^^^^^^
+src/songe/models/gguf.py:39: in read_gguf
+    _CACHE[key] = _read_gguf(paths[0])
+                  ^^^^^^^^^^^^^^^^^^^^
+src/songe/models/gguf.py:51: in _read_gguf
+    reader = GGUFReader(path, mode="r")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/gguf_reader.py:194: in __init__
+    self._build_tensors(offs, tensors_fields)
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/gguf_reader.py:379: in _build_tensors
+    np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/quants.py:17: in quant_shape_to_byte_shape
+    raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({block_size})")
+E   ValueError: Quantized tensor row size (32) is not a multiple of Q2_0 block size (64)
+=============================== warnings summary ===============================
+../../../opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428
+  /opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428: PytestConfigWarning: Unknown config option: timeout
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_artifacts.py::test_real_peft_merge_matches_adapter_model - ModuleNotFoundError: No module named 'transformers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[linux] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[darwin] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[win32] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_discovery_servers_and_local_hub_cache - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_trainable_base_passthrough_and_disk_checked_before_child - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read - ValueError: Quantized tensor row size (32) is not a multiple of Q2_0 block size (64)
+7 failed, 80 passed, 1 warning in 13.65s
+
+Same broader regression suite, unmodified archive:
+..................................................................F....F [ 82%]
+FF...FF..F.....                                                          [100%]
+=================================== FAILURES ===================================
+__________________ test_real_peft_merge_matches_adapter_model __________________
+tests/test_artifacts.py:339: in test_real_peft_merge_matches_adapter_model
+    from transformers import AutoModelForCausalLM
+E   ModuleNotFoundError: No module named 'transformers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[linux] ________
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[darwin] _______
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+_______ test_lmstudio_respects_downloads_folder_and_both_formats[win32] ________
+tests/test_model_discovery.py:23: in test_lmstudio_respects_downloads_folder_and_both_formats
+    model = tiny_model(library / "publisher/model")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+__________________ test_discovery_servers_and_local_hub_cache __________________
+tests/test_model_discovery.py:147: in test_discovery_servers_and_local_hub_cache
+    model = tiny_model(tmp_path / "model", "qwen2")
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+________ test_trainable_base_passthrough_and_disk_checked_before_child _________
+tests/test_model_discovery.py:222: in test_trainable_base_passthrough_and_disk_checked_before_child
+    folder = tiny_model(tmp_path / "safe")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/crossplatform_helpers.py:8: in tiny_model
+    from tokenizers import Tokenizer
+E   ModuleNotFoundError: No module named 'tokenizers'
+______ test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read ______
+tests/test_model_discovery.py:286: in test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read
+    info = read_gguf(path)
+           ^^^^^^^^^^^^^^^
+src/songe/models/gguf.py:29: in read_gguf
+    _CACHE[key] = _read_gguf(path)
+                  ^^^^^^^^^^^^^^^^
+src/songe/models/gguf.py:41: in _read_gguf
+    reader = GGUFReader(path, mode="r")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/gguf_reader.py:194: in __init__
+    self._build_tensors(offs, tensors_fields)
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/gguf_reader.py:379: in _build_tensors
+    np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/tmp/strata-lora-base/engine/third_party/strata-gguf-py/gguf/quants.py:17: in quant_shape_to_byte_shape
+    raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({block_size})")
+E   ValueError: Quantized tensor row size (32) is not a multiple of Q2_0 block size (64)
+=============================== warnings summary ===============================
+../../../opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428
+  /opt/pyvenv/lib/python3.13/site-packages/_pytest/config/__init__.py:1428: PytestConfigWarning: Unknown config option: timeout
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_artifacts.py::test_real_peft_merge_matches_adapter_model - ModuleNotFoundError: No module named 'transformers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[linux] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[darwin] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_lmstudio_respects_downloads_folder_and_both_formats[win32] - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_discovery_servers_and_local_hub_cache - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_trainable_base_passthrough_and_disk_checked_before_child - ModuleNotFoundError: No module named 'tokenizers'
+FAILED tests/test_model_discovery.py::test_a_gguf_with_a_tensor_type_newer_than_the_gguf_package_is_read - ValueError: Quantized tensor row size (32) is not a multiple of Q2_0 block size (64)
+7 failed, 80 passed, 1 warning in 14.30s
+
+Summary: 36 focused tests passed. Broader suite: 80 passed, 7 failed in both original and patched archive, identical failing test IDs. Six require unavailable transformers/tokenizers packages; one uses a Q2_0 fixture with an invalid block size for the bundled GGUF reader, which already recognizes that type. No CUDA execution or real model training performed. No full-size Songe candidate produced. Supervisor, evaluation backend, and multi-GPU training are outside this patch.

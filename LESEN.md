@@ -73,8 +73,8 @@ Patch **nicht** enthalten, sie laedt nur die fertige Datei.
   abrechnung, geschuetztes Veroeffentlichen). Laeuft gegen diesen LoRA-Patch;
   in unserer Songe-Lane integriert und bewiesen (36/36 Tests, davon drei
   Integrations-Tests gegen das echte gehaertete `lora_gguf_patch`).
-  Hinweis: die im Vorschlag erwaehnte `songe-strata-lora-correction-v1-tests.txt`
-  liegt noch nicht vor.
+- `docs/songe-strata-lora-correction-v1-tests.txt`: Testbericht dazu
+  (36/36 Integrations-Tests gegen das echte C++-Werkzeug).
 
 ## Herkunft
 
