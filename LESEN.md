@@ -6,7 +6,7 @@ torch-basierte Fusen und funktioniert auf Quantisaten (IQ3_S, IQ3_XXS, …):
 gemischte IQ-Dateien werden beim Laden intern konvertiert, Q8_0/F32-Basen
 bleiben bit-exakt.
 
-## Was der Patch fuegt hinzu (7 Dateien, +1302/−31)
+## Was der Patch fuegt hinzu (7 Dateien, +1315/−31)
 
 - `engine/src/split/src/gguf.{cpp,hpp}`: `Gguf::apply_lora` (Faltung, dichte
   Tensoren), `Gguf::write_gguf` (GGUF-Schreiber, erhaelt Tokenizer-Arrays,
@@ -18,6 +18,11 @@ bleiben bit-exakt.
   (Index/Anzahl/Tensor-Zaehlung/Duplikate/Konflikte/Fehlstellen),
   Q8-Range-Check, GGUF-Versions-Check, atomare Schreibung mit
   Aufraeumen bei Schreibfehler, Parallel-Schreiber ohne Clobber.
+  write_gguf erhaelt die urspruengliche Tensor-Reihenfolge der Datei
+  (kein Alphabetisieren): Packs verweisen mit absoluten Byte-Offsets auf
+  das native GGUF (`native_experts.txt`); ein umsortiertes Falt-Ergebnis
+  lehnt die Engine mit `ArenaExpertSource: ... does not match the model`
+  ab. Regressionstest in `lora_hardening.py` (54 Pruefungen).
 - `engine/src/split/tools/lora_check.cpp`: f32-Dumps zum Vergleich Original
   vs. gefaltet (auch mit leerem Adapter = Werttreue-Beweis).
 - `engine/src/split/tools/lora_gguf_patch.cpp`: das Werkzeug.
@@ -44,6 +49,22 @@ Optional kompiliert der Patch auch in die volle Split-Engine
 Ziel `strata-split-4`; danach zeigt `nm -C <binary> | grep apply_lora` ihn).
 Zum Falten selbst reicht das eigenstaendige Werkzeug — die Engine muss den
 Patch **nicht** enthalten, sie laedt nur die fertige Datei.
+
+## Live-Nachweis auf 16gb (06.12.2026)
+
+Erster echter Serve-Test der Faltung an einem Produktivmodell, ohne Internet:
+
+- Basis: `trunk40-UD-IQ3_XXS.gguf` (16 728 177 792 Byte, qwen4exp_q4_lite,
+  1021 Tensoren), Smoke-Adapter 164 224 Byte (rank 4, alpha 4, ein Tensor
+  `blk.11.attn_q.weight`, 2048x8192, Q8_0).
+- Faltung: 1 Tensor gefaltet, 1021 geschrieben, Laufzeit 1 m 41 s, reine CPU.
+- Engine-Laden: Pack mit `native_experts.txt` akzeptiert, status `loaded`,
+  262 144 Kontext, 15 376 MiB VRAM (RTX A4000 16 GB).
+- Antwort: kohaerent, nahezu wortgleich mit der Baseline-Antwort derselben
+  Engine (Smoke-Adapter ist untrainiert, beweist den Mechanismus, nicht die
+  Qualitaet).
+- Dabei gefunden und behoben: Alphabetisieren der Tensoren in `write_gguf`
+  (siehe oben) — ohne den Fix bricht jeder Serve mit Pack.
 
 ## Grenzen (absichtsvoll)
 

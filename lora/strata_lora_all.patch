@@ -1,5 +1,5 @@
 diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
-index 7a00761af..363e63b52 100644
+index 7a00761af..86a314294 100644
 --- a/engine/src/split/src/gguf.cpp
 +++ b/engine/src/split/src/gguf.cpp
 @@ -6,6 +6,8 @@
@@ -253,7 +253,7 @@ index 7a00761af..363e63b52 100644
      for (size_t i = 0; i < ts.size(); ++i) {
          Tensor& t = ts[i];
          const TypeInfo ti = type_info(t.type);
-@@ -325,16 +402,27 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+@@ -325,16 +402,28 @@ void Gguf::load_shard(const std::string& path, bool meta) {
          for (int d = 0; d < 4; ++d)
              if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
                  throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
@@ -270,6 +270,7 @@ index 7a00761af..363e63b52 100644
          t.offset = data0 + offs[i];
 +        if (for_export_ && tensors_.count(t.name))
 +            throw std::runtime_error("gguf: duplicate tensor " + t.name + " in " + path);
++        if (!tensors_.count(t.name)) order_.push_back(t.name);
          tensors_[t.name] = t;
      }
 +    if (for_export_) {
@@ -281,7 +282,7 @@ index 7a00761af..363e63b52 100644
  }
  
  const Tensor* Gguf::find(const std::string& name) const {
-@@ -616,4 +704,316 @@ void Stager::abort(const std::string& why) {
+@@ -616,4 +705,321 @@ void Stager::abort(const std::string& why) {
      cv_.notify_all();
  }
  
@@ -418,9 +419,14 @@ index 7a00761af..363e63b52 100644
 +        const uint32_t t = 8; put(&t, 4); put_str(kv.second);
 +    }
 +    uint64_t off = 0;
-+    for (const auto& kv : tensors_) {
-+        const Tensor& t = kv.second;
-+        put_str(kv.first);
++    // write in original file order; a pack's native_experts.txt references absolute byte offsets
++    std::vector<const Tensor*> seq;
++    seq.reserve(tensors_.size());
++    for (const auto& n : order_) { auto it = tensors_.find(n); if (it != tensors_.end()) seq.push_back(&it->second); }
++    if (seq.size() != tensors_.size()) { seq.clear(); for (const auto& kv : tensors_) seq.push_back(&kv.second); }
++    for (const Tensor* tp : seq) {
++        const Tensor& t = *tp;
++        put_str(t.name);
 +        const uint32_t nd = (uint32_t) t.n_dims;
 +        if (nd < 1 || nd > 4) throw std::runtime_error("write_gguf: invalid tensor rank: " + t.name);
 +        put(&nd, 4);
@@ -432,8 +438,8 @@ index 7a00761af..363e63b52 100644
 +    }
 +    put(zeros.data(), (size_t) padding(pos));
 +    int written = 0;
-+    for (const auto& kv : tensors_) {
-+        const Tensor& t = kv.second;
++    for (const Tensor* tp : seq) {
++        const Tensor& t = *tp;
 +        put(t.data, t.nbytes);
 +        put(zeros.data(), (size_t) padding(t.nbytes));
 +        if (++written % 200 == 0) std::fprintf(stderr, "write_gguf: %d/%llu tensors\n", written, (unsigned long long) nt);
@@ -599,7 +605,7 @@ index 7a00761af..363e63b52 100644
 +
  }  // namespace fnx
 diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
-index 88d0dc335..13f74d8ac 100644
+index 88d0dc335..253c65b7a 100644
 --- a/engine/src/split/src/gguf.hpp
 +++ b/engine/src/split/src/gguf.hpp
 @@ -47,7 +47,8 @@ struct Tensor {
@@ -631,7 +637,16 @@ index 88d0dc335..13f74d8ac 100644
      bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
      int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
      const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
-@@ -92,11 +105,20 @@ private:
+@@ -85,6 +98,8 @@ private:
+     };
+     std::vector<Map> maps_;
+     std::map<std::string, Tensor> tensors_;
++    // file order of tensors as read (map iteration would alphabetize and shift pack offsets)
++    std::vector<std::string> order_;
+     std::map<std::string, int64_t> ints_;
+     std::map<std::string, double> floats_;
+     std::map<std::string, std::vector<int64_t>> int_arrays_;
+@@ -92,11 +107,20 @@ private:
  #if FNX_27B
      std::map<std::string, std::vector<std::string>> str_arrays_;
  #endif
@@ -763,10 +778,10 @@ index 000000000..25398f3e5
 +}
 diff --git a/engine/tests/split/lora_hardening.py b/engine/tests/split/lora_hardening.py
 new file mode 100644
-index 000000000..e3b793e6a
+index 000000000..30fff5d44
 --- /dev/null
 +++ b/engine/tests/split/lora_hardening.py
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,358 @@
 +# /// script
 +# requires-python = ">=3.12"
 +# dependencies = ["numpy"]
@@ -1114,6 +1129,11 @@ index 000000000..e3b793e6a
 +        assert parse(race.read_bytes())[1] == tensors
 +        assert not list(tmp.glob("*.tmp.*"))
 +        passed("two writers, exactly one complete result, no clobber")
++        # packs reference the native GGUF by absolute byte offsets: the fold must keep
++        # the original tensor file order, not alphabetize it (map iteration regression)
++        order_out = list(parse(race.read_bytes())[1])
++        assert order_out == [name for name, _, _, _ in base_tensors], order_out
++        passed("fold preserves original tensor file order (pack absolute offsets)")
 +        assert shard1.read_bytes() == raw1 and shard2.read_bytes() == raw2 and adapter_path.read_bytes() == adapter_raw
 +    print(f"HARDENING RESULT: ALL OK ({checks} checks)")
 +
