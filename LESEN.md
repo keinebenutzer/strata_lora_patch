@@ -49,6 +49,5 @@ Patch **nicht** enthalten, sie laedt nur die fertige Datei.
 
 ## Herkunft
 
-Ast `agent/hermes-lora` in Gitea `pott/strata_lokal` (Tip 84a03a7c8 auf
-Upstream-main 209be8e61, Engine 0.1.75.2). End-to-end bewiesen: Real-Fold
+Entstanden als Ast `agent/hermes-lora` auf Upstream-main 209be8e61 (Engine 0.1.75.2). End-to-end bewiesen: Real-Fold
 (168 Tensoren) + gepaartes Gate gegen einen laufenden Serve.
