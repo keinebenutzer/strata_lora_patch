@@ -1,0 +1,1506 @@
+diff --git a/src/songe/artifacts/runtime.py b/src/songe/artifacts/runtime.py
+index 7784f4d..b2ede06 100644
+--- a/src/songe/artifacts/runtime.py
++++ b/src/songe/artifacts/runtime.py
+@@ -101,14 +101,16 @@ def remove_owned(path, installation_id=None):
+ 
+     marker = owned_marker(path)
+     if marker.is_file():
++        ownership = json.loads(marker.read_text(encoding="utf-8"))
+         if (
+             installation_id is not None
+-            and json.loads(marker.read_text(encoding="utf-8")).get("installation_id")
+-            != installation_id
++            and ownership.get("installation_id") != installation_id
+         ):
+             return
+         if path.is_dir():
+             shutil.rmtree(path)
+         else:
+             path.unlink(missing_ok=True)
++            if ownership.get("strata_fold") is True:
++                path.with_name(path.stem + ".fold.json").unlink(missing_ok=True)
+             marker.unlink()
+diff --git a/src/songe/artifacts/storage.py b/src/songe/artifacts/storage.py
+index d320977..6a9272d 100644
+--- a/src/songe/artifacts/storage.py
++++ b/src/songe/artifacts/storage.py
+@@ -322,21 +322,30 @@ def phase_requirements(config, store, platform, *, calibration=False):
+     if source.is_file() and config.model_ref.get("format") == "gguf":
+         dense = read_gguf(source).parameters * 2
+         if Path(config.model) == source:
+-            from gguf import GGUFReader
++            from ..models.gguf import tensor_index
+ 
+-            reader = GGUFReader(source, mode="r")
++            _, tensors = tensor_index(source)
+             # GGUF dimensions are reversed relative to the dense framework shape.
+-            adapter = (
+-                sum(
+-                    config.rank
+-                    * sum(map(int, t.shape[:2]))
+-                    * math.prod(map(int, t.shape[2:]))
+-                    * 4
+-                    for t in reader.tensors
+-                    if len(t.shape) >= 2
++            # Read all shards, including types unknown to the installed gguf package.
++            if config.upstream == "strata" and read_gguf(source).architecture == "qwen4exp":
++                # Match REPACKED_LORA_TARGETS: routed experts, embeddings,
++                # hyperconnections and other projections are frozen.
++                from ..models.peft_gguf import _STEMS
++
++                stems = {stem for module, stem in _STEMS.items()
++                         if not module.startswith(("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"))}
++                adapter = sum(config.rank * sum(shape) * 4
++                              for name, (shape, _) in tensors.items()
++                              if len(shape) == 2 and name.startswith("blk.")
++                              and name.endswith(".weight") and name.split(".")[2] in stems)
++                if not adapter:
++                    raise ValueError("No supported Flash-Next LoRA projections in the GGUF")
++            else:
++                adapter = (
++                    sum(config.rank * sum(shape[:2]) * math.prod(shape[2:]) * 4
++                        for shape, _ in tensors.values() if len(shape) >= 2)
++                    or dense
+                 )
+-                or dense
+-            )
+         key = source_key(source)
+         if not (
+             target / "models" / (key + "-bf16") / "songe_conversion.json"
+diff --git a/src/songe/models/convert.py b/src/songe/models/convert.py
+index 5c4eec2..4bc1922 100644
+--- a/src/songe/models/convert.py
++++ b/src/songe/models/convert.py
+@@ -9,13 +9,15 @@ from dataclasses import replace
+ from pathlib import Path
+ 
+ from ..artifacts.runtime import guarded_run, publish
+-from .gguf import read_gguf
++from .gguf import gguf_shards, read_gguf
+ 
+ 
+ def source_key(path):
+     path = Path(path).resolve()
+     files = (
+-        [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
++        gguf_shards(path) if path.is_file() and path.suffix == ".gguf"
++        else [path] if path.is_file()
++        else sorted(p for p in path.rglob("*") if p.is_file())
+     )
+     # Stat fingerprints avoid reading all of a user's weights just to inspect
+     # the cache. Paths + size + nanosecond mtimes invalidate ordinary changes.
+@@ -86,7 +88,7 @@ def trainable_base(
+             info = read_gguf(source)
+             if info.parameters <= 0:
+                 raise ValueError("GGUF has no tensors to convert")
+-            required = info.parameters * 2 + source.stat().st_size
++            required = info.parameters * 2 + sum(p.stat().st_size for p in gguf_shards(source))
+     if (
+         backend_kind == "mlx"
+         and not (cache / (key + "-mlx") / "songe_conversion.json").is_file()
+@@ -110,7 +112,7 @@ def trainable_base(
+                 # Final: the scheduler marks the model unsupported with this
+                 # line instead of retrying "conversion failed" for hours.
+                 raise ValueError(_untrainable(ref, source, info, download))
+-            require_disk(cache, info.parameters * 2 + source.stat().st_size)
++            require_disk(cache, info.parameters * 2 + sum(p.stat().st_size for p in gguf_shards(source)))
+             _convert(
+                 source,
+                 destination,
+diff --git a/src/songe/models/gguf.py b/src/songe/models/gguf.py
+index d30e64d..82ce3ef 100644
+--- a/src/songe/models/gguf.py
++++ b/src/songe/models/gguf.py
+@@ -1,5 +1,8 @@
+ """Read GGUF metadata using the official memory-mapped reader, never weights."""
+ 
++import math
++import re
++import struct
+ import threading
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -22,11 +25,18 @@ def read_gguf(path: Path) -> GGUFInfo:
+     """Parsing a GGUF walks every metadata array (tokenizers hold ~10^5
+     entries), so results are cached per file identity; a changed file is
+     read again."""
+-    stat = Path(path).stat()
+-    key = (str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns)
++    paths = gguf_shards(path)
++    key = tuple((str(p.resolve()), st.st_size, st.st_mtime_ns)
++                for p in paths for st in (p.stat(),))
+     with _LOCK:
+         if key not in _CACHE:
+-            _CACHE[key] = _read_gguf(path)
++            if len(paths) > 1:
++                from gguf import LlamaFileType
++
++                meta, tensors = tensor_index(paths[0])
++                _CACHE[key] = _info(meta, tensors, LlamaFileType)
++            else:
++                _CACHE[key] = _read_gguf(paths[0])
+         return _CACHE[key]
+ 
+ 
+@@ -73,18 +83,56 @@ def _file_type_name(value, names):
+ _SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+ 
+ 
+-def _from_header(path, names):
+-    """GGUFInfo from the header alone (metadata and tensor shapes)."""
+-    import math
+-    import struct
+-
+-    with open(path, "rb") as handle:
++_SHARD = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf$")
++
++
++def gguf_shards(path):
++    """The exact, ordered GGUF shard set, never a permissive glob."""
++    path = Path(path)
++    match = _SHARD.fullmatch(path.name)
++    if not match:
++        return [path]
++    prefix, index, count = match.groups()
++    count_int = int(count)
++    if not 1 <= int(index) <= count_int:
++        raise ValueError(f"Invalid GGUF shard name: {path}")
++    paths = [path.with_name(f"{prefix}-{i:05d}-of-{count}.gguf")
++             for i in range(1, count_int + 1)]
++    for shard in paths:
++        if not shard.is_file():
++            raise FileNotFoundError(f"Missing GGUF shard: {shard}")
++    return paths
++
++
++def _header(path):
++    """Read only metadata and tensor descriptors, including unknown GGML types.
++
++    This is not a payload integrity check. The native fold tool validates and
++    reads the actual weights. Skip large tokenizer arrays without allocating them.
++    """
++    size = path.stat().st_size
++    with path.open("rb") as handle:
++        def take(n):
++            if n < 0 or n > size - handle.tell():
++                raise ValueError(f"Truncated GGUF header: {path}")
++            data = handle.read(n)
++            if len(data) != n:
++                raise ValueError(f"Truncated GGUF header: {path}")
++            return data
++
++        def skip(n):
++            if n < 0 or n > size - handle.tell():
++                raise ValueError(f"Truncated GGUF header: {path}")
++            handle.seek(n, 1)
+ 
+         def read(fmt):
+-            return struct.unpack("<" + fmt, handle.read(struct.calcsize("<" + fmt)))
++            return struct.unpack("<" + fmt, take(struct.calcsize("<" + fmt)))
+ 
+         def text():
+-            return handle.read(read("Q")[0]).decode("utf-8", "replace")
++            n = read("Q")[0]
++            if n > 64 * 1024 * 1024:
++                raise ValueError(f"Oversized GGUF string: {path}")
++            return take(n).decode("utf-8")
+ 
+         def value(kind):
+             if kind == 8:
+@@ -92,30 +140,85 @@ def _from_header(path, names):
+             if kind == 9:
+                 inner, count = read("IQ")
+                 if inner in _SCALARS:
+-                    handle.seek(struct.calcsize(_SCALARS[inner]) * count, 1)
+-                else:
++                    skip(struct.calcsize("<" + _SCALARS[inner]) * count)
++                elif inner == 8:
++                    if count > (size - handle.tell()) // 8:
++                        raise ValueError(f"Truncated GGUF string array: {path}")
+                     for _ in range(count):
+-                        value(inner)
++                        skip(read("Q")[0])
++                else:
++                    raise ValueError(f"Unsupported GGUF array type {inner}: {path}")
+                 return None
++            if kind not in _SCALARS:
++                raise ValueError(f"Unsupported GGUF metadata type {kind}: {path}")
+             return read(_SCALARS[kind])[0]
+ 
+-        if handle.read(4) != b"GGUF":
++        if take(4) != b"GGUF":
+             raise ValueError(f"Not a GGUF file: {path}")
+-        _version, tensors, fields = read("IQQ")
++        version, count, fields = read("IQQ")
++        if version not in (2, 3):
++            raise ValueError(f"Unsupported GGUF version {version}: {path}")
+         metadata = {}
+         for _ in range(fields):
+             key = text()
++            if key in metadata:
++                raise ValueError(f"Duplicate GGUF metadata: {key}")
+             metadata[key] = value(read("I")[0])
+-        parameters = 0
+-        for _ in range(tensors):
+-            text()
++        tensors = {}
++        for _ in range(count):
++            name = text()
+             dimensions = read("I")[0]
+-            parameters += math.prod(read(f"{dimensions}Q"))
+-            read("IQ")  # type, offset
++            if not 1 <= dimensions <= 4 or name in tensors:
++                raise ValueError(f"Invalid or duplicate GGUF tensor: {name}")
++            shape = read(f"{dimensions}Q")
++            if not all(shape):
++                raise ValueError(f"Empty GGUF tensor: {name}")
++            typ, _offset = read("IQ")
++            tensors[name] = (shape, typ)
++    return version, metadata, tensors
++
++
++def tensor_index(path, *, require_v3=False):
++    """Metadata from shard one and every named tensor, without weight reads."""
++    paths = gguf_shards(path)
++    metadata, tensors, expected_total = None, {}, None
++    for i, shard in enumerate(paths):
++        version, meta, entries = _header(shard)
++        if require_v3 and version != 3:
++            raise ValueError(f"Strata folding requires GGUF v3: {shard}")
++        if metadata is None:
++            metadata = meta
++        elif ("general.architecture" in meta and
++              meta["general.architecture"] != metadata.get("general.architecture")):
++            raise ValueError(f"GGUF architecture mismatch in {shard}")
++        for key, expected in (("split.no", i), ("split.count", len(paths))):
++            if key in meta and (type(meta[key]) is not int or meta[key] != expected):
++                raise ValueError(f"Invalid {key} in {shard}")
++        if "split.tensors.count" in meta:
++            total = meta["split.tensors.count"]
++            if type(total) is not int or total < 0 or (expected_total is not None and total != expected_total):
++                raise ValueError(f"Invalid split.tensors.count in {shard}")
++            expected_total = total
++        if overlap := tensors.keys() & entries.keys():
++            raise ValueError(f"Duplicate GGUF tensors across shards: {sorted(overlap)}")
++        tensors.update(entries)
++    if expected_total is not None and len(tensors) != expected_total:
++        raise ValueError("GGUF split.tensors.count does not match the shard set")
++    if not isinstance(metadata.get("general.architecture"), str) or not metadata["general.architecture"]:
++        raise ValueError(f"GGUF lacks general.architecture: {path}")
++    return metadata, tensors
++
++
++def _info(metadata, tensors, names):
+     architecture, file_type = metadata.get("general.architecture"), metadata.get("general.file_type")
+     if architecture is None or file_type is None:
+-        raise ValueError(f"GGUF lacks general.architecture or general.file_type: {path}")
++        raise ValueError("GGUF lacks general.architecture or general.file_type")
+     return GGUFInfo(
+-        architecture, _file_type_name(int(file_type), names), parameters, int(file_type),
++        architecture, _file_type_name(int(file_type), names),
++        sum(math.prod(shape) for shape, _ in tensors.values()), int(file_type),
+         bool(metadata.get(f"{architecture}.pooling_type")),
+     )
++
++
++def _from_header(path, names):
++    return _info(*tensor_index(path), names)
+diff --git a/src/songe/models/peft_gguf.py b/src/songe/models/peft_gguf.py
+index ff9e6e8..bdf3423 100644
+--- a/src/songe/models/peft_gguf.py
++++ b/src/songe/models/peft_gguf.py
+@@ -8,7 +8,11 @@ scales by lora_alpha / r, so the alpha carries over unchanged.
+ """
+ 
+ import json
++import math
++import os
++import re
+ import struct
++import tempfile
+ from pathlib import Path
+ 
+ GGUF_MAGIC = b"GGUF"
+@@ -25,6 +29,10 @@ _STEMS = {
+     "mlp.gate_proj": "ffn_gate",
+     "mlp.up_proj": "ffn_up",
+     "mlp.down_proj": "ffn_down",
++    "linear_attn.out_proj": "ssm_out",
++    "mlp.shared_expert.gate_proj": "ffn_gate_shexp",
++    "mlp.shared_expert.up_proj": "ffn_up_shexp",
++    "mlp.shared_expert.down_proj": "ffn_down_shexp",
+ }
+ 
+ 
+@@ -34,7 +42,7 @@ def _gguf_bytes(kvs, tensors):
+     out = bytearray(GGUF_MAGIC + struct.pack("<IQ", GGUF_VERSION, len(tensors)))
+     out += struct.pack("<Q", len(kvs))
+     for key, gt, val in kvs:
+-        out += struct.pack("<Q", len(key)) + key.encode()
++        out += struct.pack("<Q", len(key.encode())) + key.encode()
+         out += struct.pack("<I", gt)
+         if gt == GG_STRING:
+             out += struct.pack("<Q", len(val.encode())) + val.encode()
+@@ -47,7 +55,7 @@ def _gguf_bytes(kvs, tensors):
+     info = bytearray()
+     off = 0
+     for name, dims, gt, raw in tensors:
+-        info += struct.pack("<Q", len(name)) + name.encode()
++        info += struct.pack("<Q", len(name.encode())) + name.encode()
+         info += struct.pack("<I", len(dims))
+         for d in dims:
+             info += struct.pack("<Q", d)
+@@ -75,76 +83,173 @@ def _pair_keys(key):
+     return None, None
+ 
+ 
+-def _factors(adapter_dir: Path):
+-    """Yield (base tensor name, A bytes, B bytes, r, n_in, n_out) for every LoRA pair."""
++def _float_factor(reader, key, path):
+     import numpy as np
+     from safetensors import safe_open
+ 
+-    weights = {}
+-    with safe_open(str(adapter_dir / "adapter_model.safetensors"), framework="np") as f:
++    dtype = reader.get_slice(key).get_dtype()
++    if dtype not in {"F32", "F16", "BF16"}:
++        raise ValueError(f"Unsupported PEFT factor dtype {dtype}: {key}")
++    if dtype == "BF16":
++        # NumPy has no built-in BF16. Songe's torch trainer already has torch;
++        # use its CPU safetensors reader only for this dtype, never a GPU.
++        with safe_open(str(path), framework="pt", device="cpu") as other:
++            return np.asarray(other.get_tensor(key).float().numpy(), dtype="<f4")
++    return np.asarray(reader.get_tensor(key), dtype="<f4")
++
++
++def _reorder_ssm_a(a, metadata):
++    """Match the grouped -> tiled V-head column permutation in Strata's
++    converter/conversion/qwen.py::_LinearAttentionVReorderBase.
++
++    If W' = W[:, P], then (B @ A)' = B @ A[:, P]. Never permute B.
++    Geometry is taken from the actual GGUF, not guessed from a model name.
++    """
++    arch = metadata["general.architecture"]
++    if arch not in {"qwen4exp", "qwen35", "qwen35moe"}:
++        raise ValueError(f"Unverified linear-attention layout: {arch}")
++    keys = [f"{arch}.ssm.{suffix}" for suffix in
++            ("group_count", "time_step_rank", "inner_size")]
++    k, v, inner = (metadata.get(key) for key in keys)
++    if (any(type(x) is not int or x <= 0 for x in (k, v, inner))
++            or v % k or inner % v or inner != a.shape[1]):
++        raise ValueError(f"Invalid or missing SSM geometry for {arch}: {k, v, inner}")
++    return a.reshape(a.shape[0], k, v // k, inner // v).transpose(0, 2, 1, 3).reshape(a.shape)
++
++
++def _factors(adapter_dir: Path, metadata):
++    """Every pair, or an explicit failure. Never export only part of a dream."""
++    import numpy as np
++    from safetensors import safe_open
++
++    path = adapter_dir / "adapter_model.safetensors"
++    with safe_open(str(path), framework="np") as f:
++        pairs = {}
+         for key in f.keys():
+-            weights[key] = np.asarray(f.get_tensor(key), dtype=np.float32)
+-    for key, tensor in weights.items():
+-        stem, side = _pair_keys(key)
+-        if stem is None or side != "A":
+-            continue
+-        stripped = stem
+-        if stripped.startswith("base_model."):
+-            stripped = stripped[len("base_model."):]
+-        # transformers nests the causal-LM body as model.model.layers...;
+-        # PEFT prefixes base_model.model. — strip every leading "model." so
+-        # "layers" surfaces regardless of nesting depth.
+-        while stripped.startswith("model."):
+-            stripped = stripped[len("model."):]
+-        parts = stripped.split(".")
+-        if len(parts) < 4 or parts[0] != "layers":
+-            continue
+-        layer, module = parts[1], ".".join(parts[2:])
+-        if module not in _STEMS:
+-            continue
+-        other = weights.get(stem + ".lora_B.weight")
+-        if other is None:
+-            other = weights.get(stem + ".lora_B.default.weight")
+-        if other is None:
+-            continue
+-        r, n_in = tensor.shape
+-        n_out, r2 = other.shape
+-        if r2 != r:
+-            raise ValueError(f"rank mismatch on {stem}: {r} vs {r2}")
+-        yield (
+-            f"blk.{layer}.{_STEMS[module]}.weight",
+-            np.ascontiguousarray(tensor).tobytes(),
+-            np.ascontiguousarray(other).tobytes(),
+-            r,
+-            n_in,
+-            n_out,
+-        )
+-
+-
+-def write_gguf_lora(adapter_dir, destination):
+-    """Convert a PEFT adapter directory into a llama.cpp GGUF LoRA file."""
++            stem, side = _pair_keys(key)
++            if stem is None:
++                raise ValueError(f"Unsupported adapter tensor: {key}; no LoRA pairs may be silently dropped")
++            pair = pairs.setdefault(stem, {})
++            if side in pair:
++                raise ValueError(f"Duplicate LoRA {side} for {stem}")
++            pair[side] = key
++        if not pairs:
++            raise ValueError(f"no LoRA pairs found in {adapter_dir}")
++        for stem, pair in sorted(pairs.items()):
++            if pair.keys() != {"A", "B"}:
++                raise ValueError(f"Incomplete LoRA pair: {stem}")
++            stripped = stem.removeprefix("base_model.")
++            while stripped.startswith(("model.", "language_model.")):
++                stripped = stripped.split(".", 1)[1]
++            match = re.fullmatch(r"layers\.(0|[1-9]\d*)\.(.+)", stripped)
++            if not match or match[2] not in _STEMS:
++                raise ValueError(f"Unsupported LoRA module: {stem}")
++            layer, module = match.groups()
++            # PEFT stores A as (r, n_in) and B as (n_out, r). The GGUF
++            # factors have the same row-major bytes and reversed dimensions.
++            a = _float_factor(f, pair["A"], path)
++            b = _float_factor(f, pair["B"], path)
++            if a.ndim != 2 or b.ndim != 2 or not all(a.shape + b.shape):
++                raise ValueError(f"Invalid LoRA shape on {stem}")
++            r, n_in = a.shape
++            n_out, r2 = b.shape
++            if r2 != r:
++                raise ValueError(f"rank mismatch on {stem}: {r} vs {r2}")
++            if not np.isfinite(a).all() or not np.isfinite(b).all():
++                raise ValueError(f"Non-finite LoRA weights on {stem}")
++            if module == "linear_attn.out_proj":
++                a = _reorder_ssm_a(a, metadata)
++            yield (
++                f"blk.{layer}.{_STEMS[module]}.weight",
++                np.ascontiguousarray(a).tobytes(),
++                np.ascontiguousarray(b).tobytes(),
++                r, n_in, n_out,
++            )
++
++
++def _config(adapter_dir):
++    config = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
++    if config.get("peft_type", "LORA") != "LORA":
++        raise ValueError("Only ordinary PEFT LoRA is supported")
++    for flag in ("use_rslora", "use_dora", "fan_in_fan_out", "rank_pattern", "alpha_pattern",
++                 "modules_to_save", "lora_bias", "trainable_token_indices"):
++        if config.get(flag):
++            raise ValueError(f"Unsupported PEFT LoRA option: {flag}")
++    if config.get("bias", "none") != "none":
++        raise ValueError("LoRA bias export is not supported")
++    rank, alpha = config.get("r"), config.get("lora_alpha")
++    if type(rank) is not int or not 0 < rank <= 0xffffffff:
++        raise ValueError("Invalid LoRA rank")
++    if type(alpha) not in (int, float):
++        raise ValueError("Invalid LoRA alpha")
++    try:
++        alpha = struct.unpack("<f", struct.pack("<f", alpha))[0]
++        scale = struct.unpack("<f", struct.pack("<f", alpha / rank))[0]
++    except (OverflowError, struct.error) as exc:
++        raise ValueError("Invalid LoRA alpha") from exc
++    if not math.isfinite(alpha) or alpha <= 0 or scale <= 0:
++        raise ValueError("Invalid LoRA alpha or scale")
++    return rank, alpha
++
++
++def write_gguf_lora(adapter_dir, destination, *, base):
++    """Convert all PEFT factors for the specified GGUF base (including shards).
++
++    Name/shape validation is not a proof of checkpoint identity or of an
++    architecture-specific weight permutation. Use the matching training base.
++    """
++    from .gguf import tensor_index
++
+     adapter_dir = Path(adapter_dir)
+     destination = Path(destination)
+-    config = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
+-    alpha = float(config.get("lora_alpha", 0))
+-    rank = int(config.get("r", 0))
+-    tensors = []
+-    seen_rank = None
+-    for name, a_bytes, b_bytes, r, n_in, n_out in _factors(adapter_dir):
+-        seen_rank = r if seen_rank is None else seen_rank
+-        if r != seen_rank:
+-            raise ValueError(f"mixed ranks in {adapter_dir}: {r} != {seen_rank}")
++    if os.path.lexists(destination):
++        raise FileExistsError(destination)
++    rank, alpha = _config(adapter_dir)
++    metadata, index = tensor_index(base, require_v3=True)
++    architecture = metadata["general.architecture"]
++    mixed = any(typ in (18, 21, 22, 42) for _, typ in index.values())
++    tensors, seen = [], set()
++    for name, a_bytes, b_bytes, r, n_in, n_out in _factors(adapter_dir, metadata):
++        if r != rank:
++            raise ValueError(f"LoRA rank {r} != configured rank {rank}: {name}")
++        if name in seen:
++            raise ValueError(f"Duplicate mapped LoRA target: {name}")
++        seen.add(name)
++        if name not in index:
++            raise ValueError(f"LoRA target absent from GGUF base: {name}")
++        shape, typ = index[name]
++        if tuple(shape) != (n_in, n_out):
++            raise ValueError(f"LoRA shape mismatch on {name}: {n_in, n_out} vs {shape}")
++        # The split fold tool accepts F32/Q8_0 and, for mixed-IQ models,
++        # converts these projection types to Q8_0 before folding. Do not
++        # infer that a regular non-mixed F16/Q4_K model is foldable.
++        stem = name.split(".")[2]
++        converts = mixed and stem not in {"ffn_gate", "ffn_up", "ffn_down"}
++        allowed = (0, 1, 2, 8, 12, 13, 14, 20, 23, 30) if converts else (0, 8)
++        if typ not in allowed:
++            raise ValueError(f"Unsupported GGML type {typ} for LoRA target {name}")
++        if (converts or typ == 8) and n_in % 32:
++            raise ValueError(f"LoRA target is not a whole Q8_0 row: {name}")
+         tensors.append((name + ".lora_a", [n_in, r], T_F32, a_bytes))
+         tensors.append((name + ".lora_b", [r, n_out], T_F32, b_bytes))
+     if not tensors:
+         raise ValueError(f"no LoRA pairs found in {adapter_dir}")
+     kvs = [
+-        ("general.architecture", GG_STRING, "adapter"),
++        ("general.architecture", GG_STRING, architecture),
+         ("general.type", GG_STRING, "adapter"),
+         ("adapter.type", GG_STRING, "lora"),
+         ("adapter.lora.alpha", GG_F32, alpha),
+         ("adapter.lora.rank", GG_U32, rank),
+     ]
+     destination.parent.mkdir(parents=True, exist_ok=True)
+-    destination.write_bytes(_gguf_bytes(kvs, tensors))
++    # Publish only a complete file and never clobber an existing adapter.
++    fd, temporary = tempfile.mkstemp(prefix=".lora-", suffix=".tmp", dir=destination.parent)
++    try:
++        with os.fdopen(fd, "wb") as handle:
++            handle.write(_gguf_bytes(kvs, tensors))
++            handle.flush()
++            os.fsync(handle.fileno())
++        os.link(temporary, destination)
++    finally:
++        os.unlink(temporary)
+     return destination
+diff --git a/src/songe/sleep/fuse.py b/src/songe/sleep/fuse.py
+index da9cdd9..6184320 100644
+--- a/src/songe/sleep/fuse.py
++++ b/src/songe/sleep/fuse.py
+@@ -133,88 +133,158 @@ PROGRESS = "fuse-progress.json"
+ 
+ 
+ def strata_version_name(config, artifact):
+-    """The one name a strata dream version carries everywhere: the folded GGUF's general.name,
+-    the version identifier, and the serve config's model_name. Derived from the artifact path so
+-    the fuse step and the version record agree without talking to each other. Sanitized exactly
+-    like the serve layer sanitizes model_name (no slashes: the engine's name check is literal)."""
++    """A stable, bounded serve identifier, including the version's identity.
++
++    A 64-character prefix of a long base filename loses the version suffix.
++    Reserve space for a digest instead of truncating away that identity.
++    """
++    import hashlib
+     import re
++    from pathlib import Path
+ 
+-    base_gguf = strata_base(config)
+-    return re.sub(r"[^A-Za-z0-9._-]+", "-", f"{base_gguf.stem}-{artifact.parent.name}-{artifact.stem}")[:64]
++    base = strata_base(config)
++    artifact = Path(artifact)
++    identity = f"{base.resolve()}\0{artifact.resolve()}"
++    digest = hashlib.sha256(identity.encode()).hexdigest()[:12]
++    readable = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{base.stem}-{artifact.parent.name}-{artifact.stem}")
++    return f"{readable[:51]}-{digest}"
+ 
+ 
+ def strata_base(config):
+-    """The GGUF file the fold starts from: model_ref's path or the model itself; a directory
+-    resolves to its first shard."""
++    """Resolve the immutable native GGUF, never guess between several models."""
+     from pathlib import Path
+ 
+-    base_gguf = Path((config.model_ref or {}).get("path") or config.model)
+-    if base_gguf.is_dir():
+-        ggufs = sorted(base_gguf.glob("*.gguf"))
+-        if not ggufs:
+-            raise FileNotFoundError(f"no GGUF base under {base_gguf}")
+-        base_gguf = ggufs[0]
+-    return base_gguf
++    base = Path((config.model_ref or {}).get("path") or config.model)
++    if base.is_dir():
++        candidates = sorted({strata_shards(p)[0] for p in base.glob("*.gguf")})
++        if not candidates:
++            raise FileNotFoundError(f"No native GGUF under {base}")
++        if len(candidates) != 1:
++            raise ValueError(f"Select one explicit native GGUF in {base}: found {len(candidates)} models")
++        base = candidates[0]
++    if base.suffix != ".gguf" or not base.is_file():
++        raise FileNotFoundError(f"No native GGUF base: {base}")
++    return strata_shards(base)[0].resolve()
+ 
+ 
+ def strata_shards(base_gguf):
+-    """Every shard file of a '-0000N-of-0000M' set (or the single file itself). The pack's
+-    native_experts.txt reads the frozen experts from these files beside the folded native file."""
++    from ..models.gguf import gguf_shards
++
++    return gguf_shards(base_gguf)
++
++
++def _strata_fold_bytes(base, adapter):
++    """Conservative output bound: all original shards plus expansion of
++    adapted tensors. F32 is 4 bytes/value; Q8_0 and every accepted source
++    type are smaller. Unmodified tensors keep their bytes. The base already
++    exists on disk. Allow 1 MiB for metadata/alignment changes.
++    """
++    import math
++    from ..models.gguf import tensor_index
++
++    metadata, tensors = tensor_index(base, require_v3=True)
++    adapter_metadata, factors = tensor_index(adapter, require_v3=True)
++    if metadata["general.architecture"] != adapter_metadata["general.architecture"]:
++        raise ValueError("Strata model/adapter architecture mismatch")
++    targets = {name[:-7] for name in factors if name.endswith((".lora_a", ".lora_b"))}
++    if not targets or not targets <= tensors.keys():
++        raise ValueError("Strata adapter has no targets or names missing base tensors")
++    # The hardened tool converts the supported projection targets to Q8_0
++    # or F32. Bound the full replacement size of each non-F32 target,
++    # without subtracting its original compressed payload.
++    growth = sum(math.prod(tensors[name][0]) * 4 for name in targets if tensors[name][1] != 0)
++    return sum(p.stat().st_size for p in strata_shards(base)) + growth + 1024**2
++
++
++def _sync_directory(path):
++    if os.name != "nt":
++        fd = os.open(path, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++
++
++def strata_fold(config, adapter, destination, scratch, tool, check, *, ownership=None):
++    """Run the native hardened fold tool, then publish without overwriting.
++
++    Stage the GGUF and its metadata in a private directory on the same
++    volume. The artifact is linked into place last; a pre-existing artifact
++    or sidecar is never replaced. Rejected candidates carry an ownership
++    marker so Songe's existing cleanup can reclaim their disk space.
++    """
+     import re
++    import tempfile
++    from ..artifacts.runtime import owned_marker
++    from ..artifacts.storage import require_publish_volume
++    from ..models.convert import require_disk
+ 
+-    match = re.search(r"^(.*)-\d{4,}-of-(\d{4,})$", base_gguf.stem)
+-    if not match:
+-        return [base_gguf]
+-    return sorted(base_gguf.parent.glob(f"{match.group(1)}-*of-{match.group(2)}.gguf"))
+-
+-
+-def strata_fold(config, adapter, destination, scratch, tool, check):
+-    """Fold a llama.cpp GGUF LoRA into the GGUF base with Strata's lora_gguf_patch (torch-free,
+-    keeps the base's quantization): one folded GGUF, named by strata_version_name, with the
+-    original shards symlinked beside it (native_experts.txt reads the experts from them)."""
+-    import uuid
+-
+-    base_gguf = strata_base(config)
++    if destination.suffix != ".gguf" or re.fullmatch(r".*-\d{5}-of-\d{5}\.gguf", destination.name):
++        raise ValueError(f"Strata fold requires a single-file GGUF destination: {destination}")
++    base = strata_base(config)
+     name = strata_version_name(config, destination)
+-    staging = scratch / (destination.name + "-" + uuid.uuid4().hex)
+-    command = [str(tool), str(base_gguf), str(adapter), str(staging), name]
++    require_publish_volume(scratch, destination)
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    sidecar = destination.with_name(destination.stem + ".fold.json")
++    marker = owned_marker(destination)
++    for path in (destination, sidecar, marker):
++        if os.path.lexists(path):
++            raise FileExistsError(path)
++    require_disk(scratch, _strata_fold_bytes(base, adapter))
++    ownership = ownership or {
++        "base": config.model, "adapter": str(adapter),
++        "installation_id": work_identity(adapter),
++    }
++    with tempfile.TemporaryDirectory(prefix=".strata-fold-", dir=scratch) as temporary:
++        from pathlib import Path
+ 
+-    try:
+-        # Plain subprocess, deliberately: the fold tool is a native mmap-based reader/writer whose
+-        # memory is reclaimable page cache, while songe's training guard (tuned for runaway torch
+-        # allocation) would kill every fold of a model larger than the free RAM. The real resource
+-        # — disk for the folded file — is prefighted by export_candidate (require_disk).
+-        proc = subprocess.run(
+-            command,
+-            stdout=subprocess.DEVNULL,
+-            stderr=subprocess.PIPE,
+-            start_new_session=True,
+-        )
+-        if proc.returncode or not staging.is_file():
++        stage = Path(temporary)
++        staging = stage / "folded.gguf"
++        command = [str(tool), str(base), str(adapter), str(staging), name]
++        # No torch memory guard: the native tool maps reclaimable weights.
++        # The indivisible journal operation checks cancellation before and
++        # after the native process. Never publish an interrupted candidate.
++        check()
++        proc = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
++                              start_new_session=True)
++        if proc.returncode or not staging.is_file() or staging.stat().st_size == 0:
+             from ..telemetry import failure_hint, log_child_stderr
+ 
+             log_child_stderr(getattr(proc, "stderr", None))
+             raise RuntimeError(failure_hint("Strata LoRA fold"))
+-        destination.parent.mkdir(parents=True, exist_ok=True)
+-        for shard in strata_shards(base_gguf):
++        check()
++        # Base links are shared immutable inputs, not learned artifacts.
++        # Never overwrite an existing conflicting link or file.
++        for shard in strata_shards(base):
+             link = destination.parent / shard.name
+-            if not link.exists() and link.resolve() != shard.resolve():
+-                link.symlink_to(shard)
+-        write_json(
+-            destination.parent / (destination.stem + ".fold.json"),
+-            {
+-                "base": str(base_gguf),
+-                "adapter": str(adapter),
+-                "destination": str(destination),
+-                "name": name,
+-                "tool": str(tool),
+-            },
+-        )
+-        staging.rename(destination)
++            try:
++                if link.resolve() != shard.resolve() and not os.path.lexists(link):
++                    link.symlink_to(shard.resolve())
++            except FileExistsError:
++                pass
++            if not link.is_file() or link.resolve() != shard.resolve():
++                raise FileExistsError(f"Conflicting native shard link: {link}")
++        fold_meta = {
++            "base": str(base), "adapter": ownership["adapter"],
++            "destination": str(destination), "name": name, "tool": str(tool),
++        }
++        write_json(stage / "fold.json", fold_meta)
++        write_json(stage / "owned.json", ownership | {"strata_fold": True})
++        with staging.open("r+b") as f:
++            os.fsync(f.fileno())
++        published = []
++        try:
++            # Hard links are atomic no-clobber publication, unlike rename.
++            for source, target in ((stage / "fold.json", sidecar),
++                                   (stage / "owned.json", marker), (staging, destination)):
++                os.link(source, target)
++                published.append(target)
++            _sync_directory(destination.parent)
++        except BaseException:
++            for path in reversed(published):
++                path.unlink(missing_ok=True)
++            raise
+         return destination
+-    finally:
+-        if staging.exists():
+-            staging.unlink()
+ 
+ 
+ def export_candidate(
+@@ -244,19 +314,48 @@ def export_candidate(
+         "adapter": str(adapter),
+         "installation_id": work_identity(adapter),
+     }
+-    if destination.exists():
++    if os.path.lexists(destination):
+         import json
+ 
+         marker = owned_marker(destination)
+-        if marker.is_file():
++        if not destination.is_symlink() and destination.exists() and marker.is_file():
+             saved = json.loads(marker.read_text(encoding="utf-8"))
+             if all(saved.get(k) == v for k, v in ownership.items()):
+                 return destination
+         raise RuntimeError("Candidate destination belongs to another run")
+ 
+     mlx_adapter = (adapter / "adapters.safetensors").is_file()
+-    # A GGUF LoRA is the adapter converted, whichever trainer wrote it; only
+-    # merges need room for the base (173 GB asked for Flash-Next's 145 MB LoRA).
++    tool = getattr(config, "strata_fold_tool", "") or os.environ.get("SONGE_STRATA_FOLD_TOOL", "")
++    if config.upstream == "strata" and (kind != "gguf-full" or not tool):
++        raise ValueError("Strata export requires gguf-full and strata_fold_tool (or SONGE_STRATA_FOLD_TOOL)")
++    base_gguf = None
++    if kind == "gguf-full" and tool:
++        try:
++            base_gguf = strata_base(config)
++        except FileNotFoundError:
++            if config.upstream == "strata" or adapter.suffix == ".gguf":
++                raise
++    if base_gguf is not None:
++        if adapter.is_file() and adapter.suffix == ".gguf":
++            return strata_fold(config, adapter, destination, scratch, tool, check, ownership=ownership)
++        if adapter.is_dir() and (adapter / "adapter_model.safetensors").is_file():
++            import tempfile
++            from pathlib import Path
++            from ..models.peft_gguf import write_gguf_lora
++
++            # The converted F32 factors can exceed the saved PEFT file's size.
++            # Preflight them separately; strata_fold checks the actual GGUF
++            # output budget after conversion, including *all* source shards.
++            require_disk(scratch, 2 * weight_bytes(adapter) + 1024**2)
++            with tempfile.TemporaryDirectory(prefix=".strata-adapter-", dir=scratch) as temporary:
++                gguf_adapter = Path(temporary) / "adapter.gguf"
++                check()
++                write_gguf_lora(adapter, gguf_adapter, base=base_gguf)
++                return strata_fold(config, gguf_adapter, destination, scratch, tool, check, ownership=ownership)
++        if config.upstream == "strata":
++            raise ValueError(f"Strata requires a PEFT directory or GGUF LoRA: {adapter}")
++
++    # Other upstreams retain their original export path and disk budget.
+     required = (
+         mlx_gguf_lora_bytes(adapter)
+         if kind == "gguf-lora"
+@@ -264,31 +363,6 @@ def export_candidate(
+     )
+     require_disk(scratch, required)
+ 
+-    if kind == "gguf-full" and adapter.suffix == ".gguf":
+-        # A GGUF adapter (unsloth/llama.cpp format) plus a configured fold tool: fold it into the
+-        # GGUF base with Strata's lora_gguf_patch — torch-free, and the base keeps its quantization
+-        # (the torch fuse would widen a 4-bit base to 8-bit).
+-        tool = getattr(config, "strata_fold_tool", "") or os.environ.get("SONGE_STRATA_FOLD_TOOL", "")
+-        if tool:
+-            return strata_fold(config, adapter, destination, scratch, tool, check)
+-
+-    if kind == "gguf-full" and adapter.is_dir():
+-        # A trained PEFT adapter directory plus a configured fold tool: convert it to a
+-        # llama.cpp GGUF LoRA (the format lora_gguf_patch folds), then fold it into the
+-        # GGUF base — the strata dream's weights reach the served model quantization-preserving.
+-        tool = getattr(config, "strata_fold_tool", "") or os.environ.get("SONGE_STRATA_FOLD_TOOL", "")
+-        if tool:
+-            try:
+-                base_gguf = strata_base(config)
+-            except FileNotFoundError:
+-                base_gguf = None
+-            if base_gguf is not None and base_gguf.suffix == ".gguf":
+-                gguf_adapter = scratch / (destination.name + ".lora.gguf")
+-                from ..models.peft_gguf import write_gguf_lora
+-
+-                write_gguf_lora(adapter, gguf_adapter)
+-                return strata_fold(config, gguf_adapter, destination, scratch, tool, check)
+-
+     if kind == "mlx-fused":
+         return fuse(
+             config,
+diff --git a/src/songe/upstream/protection.py b/src/songe/upstream/protection.py
+index d41d2b2..6a8d42e 100644
+--- a/src/songe/upstream/protection.py
++++ b/src/songe/upstream/protection.py
+@@ -16,6 +16,10 @@ from ..platform import current
+ 
+ def weight_bytes(path):
+     path = Path(path)
++    if path.is_file() and path.suffix == ".gguf":
++        from ..models.gguf import gguf_shards
++
++        return sum(shard.stat().st_size for shard in gguf_shards(path))
+     return (
+         sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+         if path.is_dir()
+diff --git a/tests/test_peft_gguf.py b/tests/test_peft_gguf.py
+index 32adc58..82e7037 100644
+--- a/tests/test_peft_gguf.py
++++ b/tests/test_peft_gguf.py
+@@ -1,12 +1,15 @@
+ """tests for peft_gguf: a PEFT adapter directory becomes a GGUF LoRA that lora_gguf_patch folds."""
+ 
+ import json
++import os
++import subprocess
+ import struct
+ from pathlib import Path
+ 
+ import numpy as np
++import pytest
+ 
+-from songe.models.peft_gguf import write_gguf_lora
++from songe.models.peft_gguf import GG_STRING, GG_U32, T_F32, _STEMS, _gguf_bytes, write_gguf_lora
+ 
+ 
+ def _safetensors(path, tensors):
+@@ -22,21 +25,58 @@ def _safetensors(path, tensors):
+     path.write_bytes(struct.pack("<Q", len(encoded) + pad) + encoded + b" " * pad + bytes(blob))
+ 
+ 
++MODULES = [
++    ("self_attn.q_proj", 8, 6),
++    ("self_attn.k_proj", 8, 6),
++    ("self_attn.v_proj", 8, 6),
++    ("self_attn.o_proj", 6, 8),
++    ("mlp.gate_proj", 8, 10),
++    ("mlp.up_proj", 8, 10),
++    ("mlp.down_proj", 10, 8),
++    ("linear_attn.out_proj", 8, 6),
++    ("mlp.shared_expert.gate_proj", 8, 10),
++    ("mlp.shared_expert.up_proj", 8, 10),
++    ("mlp.shared_expert.down_proj", 10, 8),
++]
++BASE_KVS = [
++    ("general.architecture", GG_STRING, "qwen4exp"),
++    ("general.type", GG_STRING, "model"),
++    ("general.file_type", GG_U32, 0),
++    ("qwen4exp.ssm.group_count", GG_U32, 2),
++    ("qwen4exp.ssm.time_step_rank", GG_U32, 4),
++    ("qwen4exp.ssm.inner_size", GG_U32, 8),
++]
++
++
++def _base(tmp_path, *, split=True, kvs=None):
++    rng = np.random.default_rng(11)
++    groups = []
++    for layer in (0, 1):
++        group = []
++        for module, n_in, n_out in MODULES:
++            w = rng.normal(0, 0.2, (n_out, n_in)).astype("<f4")
++            group.append((f"blk.{layer}.{_STEMS[module]}.weight", [n_in, n_out], T_F32, w.tobytes()))
++        groups.append(group)
++    kvs = BASE_KVS if kvs is None else kvs
++    if not split:
++        base = tmp_path / "base.gguf"
++        base.write_bytes(_gguf_bytes(kvs, groups[0] + groups[1]))
++        return base
++    for i, group in enumerate(groups):
++        (tmp_path / f"base-{i+1:05d}-of-00002.gguf").write_bytes(_gguf_bytes(kvs + [
++            ("split.no", GG_U32, i), ("split.count", GG_U32, 2),
++            ("split.tensors.count", GG_U32, sum(map(len, groups))),
++        ], group))
++    return tmp_path / "base-00001-of-00002.gguf"
++
++
+ def _peft_dir(tmp_path):
+     adapter = tmp_path / "adapter"
+     adapter.mkdir()
+     (adapter / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}))
+     rng = np.random.default_rng(7)
+     weights = {}
+-    for module, n_in, n_out in [
+-        ("self_attn.q_proj", 8, 6),
+-        ("self_attn.k_proj", 8, 6),
+-        ("self_attn.v_proj", 8, 6),
+-        ("self_attn.o_proj", 6, 8),
+-        ("mlp.gate_proj", 8, 10),
+-        ("mlp.up_proj", 8, 10),
+-        ("mlp.down_proj", 10, 8),
+-    ]:
++    for module, n_in, n_out in MODULES:
+         for layer in (0, 1):
+             stem = f"base_model.model.layers.{layer}.{module}"
+             weights[stem + ".lora_A.weight"] = rng.normal(0, 0.1, (4, n_in))
+@@ -92,10 +132,10 @@ def _parse_gguf(data):
+ 
+ def test_write_gguf_lora_structure(tmp_path):
+     adapter = _peft_dir(tmp_path)
+-    out = write_gguf_lora(adapter, tmp_path / "lora.gguf")
++    out = write_gguf_lora(adapter, tmp_path / "lora.gguf", base=_base(tmp_path))
+     data = out.read_bytes()
+     kvs, tensors, _ = _parse_gguf(data)
+-    assert kvs["general.architecture"] == "adapter"
++    assert kvs["general.architecture"] == "qwen4exp"
+     assert kvs["general.type"] == "adapter"
+     assert kvs["adapter.type"] == "lora"
+     assert kvs["adapter.lora.alpha"] == 8.0
+@@ -104,7 +144,7 @@ def test_write_gguf_lora_structure(tmp_path):
+     expected = {
+         f"blk.{layer}.{stem}.weight.{side}"
+         for layer in (0, 1)
+-        for stem in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
++        for stem in _STEMS.values()
+         for side in ("lora_a", "lora_b")
+     }
+     assert set(tensors) == expected
+@@ -116,7 +156,7 @@ def test_write_gguf_lora_structure(tmp_path):
+ 
+ def test_write_gguf_lora_bytes_match_peft_factors(tmp_path):
+     adapter = _peft_dir(tmp_path)
+-    out = write_gguf_lora(adapter, tmp_path / "lora.gguf")
++    out = write_gguf_lora(adapter, tmp_path / "lora.gguf", base=_base(tmp_path))
+     data = out.read_bytes()
+     kvs, tensors, header_end = _parse_gguf(data)
+     # the first tensor's bytes start at its recorded offset, aligned to 32
+@@ -139,61 +179,190 @@ def test_write_gguf_lora_rejects_empty_adapter(tmp_path):
+     (adapter / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}))
+     _safetensors(adapter / "adapter_model.safetensors", {"unrelated.weight": np.ones((2, 2))})
+     try:
+-        write_gguf_lora(adapter, tmp_path / "lora.gguf")
++        write_gguf_lora(adapter, tmp_path / "lora.gguf", base=_base(tmp_path))
+     except ValueError as exc:
+         assert "no LoRA pairs" in str(exc)
+     else:
+         raise AssertionError("expected ValueError for an adapter without LoRA pairs")
+ 
+ 
+-def test_fold_with_engine_tool(tmp_path):
+-    """End-to-end: converter output folds into a tiny F32 base with the real lora_gguf_patch."""
+-    tool = Path("/work/hermes/home/strata_lora/engine/build-tools/lora_gguf_patch")
+-    if not tool.is_file():
+-        import pytest
++def _tool():
++    tool = os.environ.get("SONGE_STRATA_FOLD_TOOL")
++    if not tool:
++        pytest.skip("Set SONGE_STRATA_FOLD_TOOL to the hardened native tool for integration tests")
++    assert Path(tool).is_file(), tool
++    return tool
+ 
+-        pytest.skip("engine build-tools not built")
+-    adapter = _peft_dir(tmp_path)
+-    lora = write_gguf_lora(adapter, tmp_path / "lora.gguf")
+-    # tiny base GGUF: the seven stems for layers 0-1, F32 tensors
+-    from songe.models.peft_gguf import _gguf_bytes, GG_STRING, T_F32
+ 
+-    shapes = {
+-        "attn_q": (8, 6), "attn_k": (8, 6), "attn_v": (8, 6), "attn_output": (6, 8),
+-        "ffn_gate": (8, 10), "ffn_up": (8, 10), "ffn_down": (10, 8),
+-    }
+-    rng = np.random.default_rng(11)
+-    tensors = []
+-    for layer in (0, 1):
+-        for stem, (n_in, n_out) in shapes.items():
+-            w = rng.normal(0, 0.2, (n_out, n_in))
+-            tensors.append((f"blk.{layer}.{stem}.weight", [n_in, n_out], T_F32, w.tobytes()))
+-    base = tmp_path / "base.gguf"
+-    base.write_bytes(_gguf_bytes(
+-        [("general.architecture", GG_STRING, "llama"), ("general.type", GG_STRING, "model")], tensors))
+-    out = tmp_path / "folded.gguf"
+-    import subprocess
++def _matrix(path, name):
++    data = path.read_bytes()
++    _, tensors, end = _parse_gguf(data)
++    dims, typ, off = tensors[name]
++    assert typ == 0
++    start = (end + 31) // 32 * 32 + off
++    return np.frombuffer(data[start:start + 4 * np.prod(dims)], dtype="<f4").reshape(dims[::-1])
++
+ 
+-    proc = subprocess.run([str(tool), str(base), str(lora), str(out), "tiny-folded"], capture_output=True)
++def test_fold_with_engine_tool(tmp_path):
++    """All exported factors, both base shards, actual hardened C++ arithmetic."""
++    tool = _tool()
++    adapter = _peft_dir(tmp_path)
++    base = _base(tmp_path)
++    lora = write_gguf_lora(adapter, tmp_path / "lora.gguf", base=base)
++    out = tmp_path / "folded.gguf"
++    proc = subprocess.run([tool, str(base), str(lora), str(out), "tiny-folded"], capture_output=True)
+     assert proc.returncode == 0, proc.stderr.decode()
+     kvs, folded_tensors, _ = _parse_gguf(out.read_bytes())
+     assert kvs["general.name"] == "tiny-folded"
+-    assert len(folded_tensors) == len(tensors)
+-    # spot-check the arithmetic: W' = W + (alpha/r) * B @ A on layer 0 attn_q
++    assert len(folded_tensors) == 2 * len(MODULES)
+     from safetensors import safe_open
+ 
+     with safe_open(str(adapter / "adapter_model.safetensors"), framework="np") as f:
+-        a = np.asarray(f.get_tensor("base_model.model.layers.0.self_attn.q_proj.lora_A.weight"), dtype=np.float32)
+-        b = np.asarray(f.get_tensor("base_model.model.layers.0.self_attn.q_proj.lora_B.weight"), dtype=np.float32)
+-    dims, gt, off = folded_tensors["blk.0.attn_q.weight"]
+-    n_in, n_out = dims
+-    _, _, header_end = _parse_gguf(out.read_bytes())
+-    start = (header_end + 31) // 32 * 32 + off
+-    raw = out.read_bytes()[start : start + 4 * n_in * n_out]
+-    folded = np.frombuffer(raw, dtype=np.float32).reshape(n_out, n_in)
+-    _, base_tensors, base_head_end = _parse_gguf(base.read_bytes())
+-    bdims, bgt, boff = base_tensors["blk.0.attn_q.weight"]
+-    bstart = (base_head_end + 31) // 32 * 32 + boff
+-    w = np.frombuffer(base.read_bytes()[bstart : bstart + 4 * n_in * n_out], dtype=np.float32).reshape(n_out, n_in)
+-    expected = w + (8.0 / 4.0) * (b @ a)
+-    assert np.allclose(folded, expected, atol=1e-5)
++        for layer in (0, 1):
++            shard = tmp_path / f"base-{layer+1:05d}-of-00002.gguf"
++            for module, _, _ in MODULES:
++                stem = f"base_model.model.layers.{layer}.{module}"
++                a = f.get_tensor(stem + ".lora_A.weight")
++                b = f.get_tensor(stem + ".lora_B.weight")
++                delta = b @ a
++                if module == "linear_attn.out_proj":
++                    # Independent explicit order: two K heads, two V heads
++                    # per K, two channels per V head. Only columns change.
++                    delta = delta[:, [0, 1, 4, 5, 2, 3, 6, 7]]
++                name = f"blk.{layer}.{_STEMS[module]}.weight"
++                expected = _matrix(shard, name) + 2.0 * delta
++                np.testing.assert_allclose(_matrix(out, name), expected, atol=1e-5, rtol=1e-5)
++
++
++@pytest.mark.parametrize("error", ["orphan_a", "orphan_b", "unknown", "duplicate", "rank", "shape", "nan", "absent", "alpha", "rs_lora", "dora", "fan", "bias", "missing_geometry", "missing_shard"])
++def test_rejects_partial_or_wrong_adapters(tmp_path, error):
++    adapter = tmp_path / "adapter"
++    adapter.mkdir()
++    stem = "base_model.model.layers.0.self_attn.q_proj"
++    weights = {stem + ".lora_A.weight": np.ones((4, 8)), stem + ".lora_B.weight": np.ones((6, 4))}
++    config = {"r": 4, "lora_alpha": 8}
++    kvs = BASE_KVS
++    if error == "orphan_a":
++        del weights[stem + ".lora_B.weight"]
++    elif error == "orphan_b":
++        del weights[stem + ".lora_A.weight"]
++    elif error == "unknown":
++        weights["unrelated.weight"] = np.ones((2, 2))
++    elif error == "duplicate":
++        weights[stem + ".lora_A.default.weight"] = np.ones((4, 8))
++    elif error == "rank":
++        config["r"] = 8
++    elif error == "shape":
++        weights[stem + ".lora_A.weight"] = np.ones((4, 7))
++    elif error == "nan":
++        weights[stem + ".lora_A.weight"][0, 0] = np.nan
++    elif error == "absent":
++        weights = {k.replace("layers.0.", "layers.99."): v for k, v in weights.items()}
++    elif error == "alpha":
++        config["lora_alpha"] = 0
++    elif error == "rs_lora":
++        config["use_rslora"] = True
++    elif error == "dora":
++        config["use_dora"] = True
++    elif error == "fan":
++        config["fan_in_fan_out"] = True
++    elif error == "bias":
++        config["bias"] = "all"
++    elif error == "missing_geometry":
++        weights = {k.replace("self_attn.q_proj", "linear_attn.out_proj"): v for k, v in weights.items()}
++        kvs = [x for x in BASE_KVS if not x[0].endswith("ssm.group_count")]
++    (adapter / "adapter_config.json").write_text(json.dumps(config))
++    _safetensors(adapter / "adapter_model.safetensors", weights)
++    base = _base(tmp_path, kvs=kvs)
++    if error == "missing_shard":
++        (tmp_path / "base-00002-of-00002.gguf").unlink()
++    out = tmp_path / "lora.gguf"
++    with pytest.raises((ValueError, FileNotFoundError)):
++        write_gguf_lora(adapter, out, base=base)
++    assert not out.exists()
++    assert not list(tmp_path.glob(".lora-*.tmp"))
++
++
++def test_no_adapter_overwrite(tmp_path):
++    adapter = _peft_dir(tmp_path)
++    base = _base(tmp_path)
++    original = base.read_bytes()
++    with pytest.raises(FileExistsError):
++        write_gguf_lora(adapter, base, base=base)
++    assert base.read_bytes() == original
++    out = tmp_path / "existing.gguf"
++    out.symlink_to(tmp_path / "missing.gguf")
++    with pytest.raises(FileExistsError):
++        write_gguf_lora(adapter, out, base=base)
++    assert out.is_symlink()
++
++
++def test_shard_index_and_cache_identity(tmp_path):
++    from songe.models.convert import source_key
++    from songe.models.gguf import tensor_index, read_gguf
++    from songe.upstream.protection import weight_bytes
++
++    base = _base(tmp_path)
++    second = tmp_path / "base-00002-of-00002.gguf"
++    _, index = tensor_index(base)
++    assert len(index) == 22
++    assert weight_bytes(base) == base.stat().st_size + second.stat().st_size
++    assert source_key(base) == source_key(second)
++    before = source_key(base)
++    # Header-only read aggregates every shard, including unknown types.
++    pytest.importorskip("gguf")
++    assert read_gguf(base).parameters == sum(np.prod(shape) for shape, _ in index.values())
++    with second.open("ab") as f:
++        f.write(b"extra padding")
++    assert source_key(base) != before
++
++
++def test_mixed_iq_q4k_folds_with_hardened_tool(tmp_path):
++    tool = _tool()
++    base = tmp_path / "base.gguf"
++    name = "blk.11.attn_q.weight"
++    frozen = bytes(range(110))
++    base.write_bytes(_gguf_bytes(BASE_KVS, [
++        (name, [256, 4], 12, bytes(144 * 4)),
++        ("blk.0.ffn_up_exps.weight", [256, 1, 1], 21, frozen),
++    ]))
++    adapter = tmp_path / "adapter"
++    adapter.mkdir()
++    (adapter / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 4}))
++    stem = "base_model.model.layers.11.self_attn.q_proj"
++    a = np.full((4, 256), 0.25, dtype="<f4")
++    b = np.full((4, 4), 0.5, dtype="<f4")
++    _safetensors(adapter / "adapter_model.safetensors", {stem + ".lora_A.weight": a, stem + ".lora_B.weight": b})
++    lora = write_gguf_lora(adapter, tmp_path / "adapter.gguf", base=base)
++    out = tmp_path / "folded.gguf"
++    proc = subprocess.run([tool, str(base), str(lora), str(out)], capture_output=True)
++    assert proc.returncode == 0, proc.stderr.decode()
++    data = out.read_bytes()
++    _, tensors, end = _parse_gguf(data)
++    start = (end + 31) // 32 * 32
++    dims, typ, off = tensors[name]
++    assert dims == [256, 4] and typ == 8
++    payload = data[start+off:start+off+34*32]
++    for i in range(32):
++        block = payload[34*i:34*(i+1)]
++        scale = np.frombuffer(block[:2], dtype="<f2").astype(np.float32)[0]
++        vals = np.frombuffer(block[2:], dtype=np.int8).astype(np.float32) * scale
++        np.testing.assert_allclose(vals, 0.5, atol=0.005)
++    _, typ, off = tensors["blk.0.ffn_up_exps.weight"]
++    assert typ == 21 and data[start+off:start+off+110] == frozen
++
++
++@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
++def test_peft_float_formats_convert_to_f32(tmp_path, dtype):
++    torch = pytest.importorskip("torch")
++    from safetensors.torch import save_file
++    adapter = tmp_path / "adapter"
++    adapter.mkdir()
++    (adapter / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 4}))
++    stem = "base_model.model.model.language_model.layers.0.self_attn.q_proj"
++    a = torch.arange(32).reshape(4, 8).to(getattr(torch, dtype)) / 32
++    b = torch.arange(24).reshape(6, 4).to(getattr(torch, dtype)) / 32
++    save_file({stem + ".lora_A.weight": a, stem + ".lora_B.weight": b}, str(adapter / "adapter_model.safetensors"))
++    out = write_gguf_lora(adapter, tmp_path / "lora.gguf", base=_base(tmp_path))
++    np.testing.assert_array_equal(_matrix(out, "blk.0.attn_q.weight.lora_a"), a.float().numpy())
++    np.testing.assert_array_equal(_matrix(out, "blk.0.attn_q.weight.lora_b"), b.float().numpy())
+diff --git a/tests/test_strata_fold.py b/tests/test_strata_fold.py
+index 79114d3..a0ca1b6 100644
+--- a/tests/test_strata_fold.py
++++ b/tests/test_strata_fold.py
+@@ -1,10 +1,10 @@
+ """Strata fold path: a GGUF adapter plus lora_gguf_patch replaces the torch fuse.
+ 
+ No servers, no torch: the fold tool is a fake that records its command line, the base is a
+-fake shard set. Proves: the branch is taken for a .gguf adapter with a configured tool, the
++small valid shard set. Proves: the branch is taken for a .gguf adapter with a configured tool, the
+ folded file lands at the destination under the version name, the original shards are
+ symlinked beside it (native_experts.txt reads them there), the sidecar names the version,
+-a failed fold leaves nothing behind, and without a tool the old export path is untouched.
++a failed fold leaves nothing behind, and without a tool Strata fails closed.
+ """
+ 
+ import json
+@@ -18,6 +18,19 @@ from songe.config import Config
+ from songe.log import Store
+ from songe.platform import Rooted
+ from songe.sleep import fuse
++from songe.models.peft_gguf import GG_STRING, GG_U32, GG_F32, _gguf_bytes
++from songe.artifacts.runtime import owned_marker, remove_owned
++
++
++def _adapter(path):
++    path.write_bytes(_gguf_bytes([
++        ("general.architecture", GG_STRING, "qwen4exp"),
++        ("general.type", GG_STRING, "adapter"),
++        ("adapter.type", GG_STRING, "lora"),
++        ("adapter.lora.alpha", GG_F32, 4.0),
++    ], [("blk.0.attn_q.weight.lora_a", [8, 4], 0, bytes(128)),
++        ("blk.0.attn_q.weight.lora_b", [4, 6], 0, bytes(96))]))
++    return path
+ 
+ GB = 10**9
+ 
+@@ -42,7 +55,12 @@ def strata_env(tmp_path, monkeypatch):
+     shards = library / "base-model"
+     shards.mkdir(parents=True)
+     for n in (1, 2):
+-        (shards / f"base-model-0000{n}-of-00002.gguf").write_bytes(b"fake shard")
++        (shards / f"base-model-0000{n}-of-00002.gguf").write_bytes(_gguf_bytes([
++            ("general.architecture", GG_STRING, "qwen4exp"),
++            ("general.file_type", GG_U32, 0),
++            ("split.no", GG_U32, n - 1), ("split.count", GG_U32, 2),
++            ("split.tensors.count", GG_U32, 2),
++        ], [(f"blk.{n-1}.attn_q.weight", [8, 6], 0, bytes(192))]))
+     config = Config(
+         model=str(shards / "base-model-00001-of-00002.gguf"),
+         models_dir=str(library),
+@@ -67,7 +85,8 @@ def test_strata_version_name_is_sanitized_and_path_derived(strata_env):
+     _, _, _, config = strata_env
+     artifact = Path("/any/versions/night-3/scale-1-artifact.gguf")
+     name = fuse.strata_version_name(config, artifact)
+-    assert name == "base-model-00001-of-00002-night-3-scale-1-artifact"
++    assert name.startswith("base-model-00001-of-00002-night-3-scale-1-artifact-")
++    assert name != fuse.strata_version_name(config, artifact.with_name("scale-2-artifact.gguf"))
+     assert "/" not in name and len(name) <= 64
+ 
+ 
+@@ -89,7 +108,7 @@ def test_export_candidate_folds_names_and_links_shards(strata_env, monkeypatch):
+     work = scratch / "versions" / "night-1"
+     work.mkdir(parents=True)
+     adapter = work / "adapter.gguf"
+-    adapter.write_bytes(b"fake adapter")
++    _adapter(adapter)
+     destination = work / "scale-1-artifact.gguf"
+     seen = {}
+ 
+@@ -112,13 +131,19 @@ def test_export_candidate_folds_names_and_links_shards(strata_env, monkeypatch):
+     sidecar = json.loads((work / "scale-1-artifact.fold.json").read_text())
+     assert sidecar["name"] == seen["argv"][4]
+     assert sidecar["destination"] == str(destination)
++    assert owned_marker(destination).is_file()
++    assert fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), lambda: None) == destination
+     # the original shards are symlinked beside the folded file (native_experts.txt reads them there)
+     for name in ("base-model-00001-of-00002.gguf", "base-model-00002-of-00002.gguf"):
+         link = work / name
+         assert link.is_symlink()
+         assert link.resolve() == (Path(config.models_dir) / "base-model" / name).resolve()
+     # nothing staged left behind
+-    assert not list(scratch.glob(".scale-1-artifact-*"))
++    assert not list(scratch.glob(".strata-fold-*"))
++    remove_owned(destination)
++    assert not destination.exists() and not owned_marker(destination).exists()
++    assert not (work / "scale-1-artifact.fold.json").exists()
++    assert Path(config.model).is_file()
+ 
+ 
+ def test_failed_fold_leaves_no_destination_and_no_staging(strata_env, monkeypatch):
+@@ -127,7 +152,7 @@ def test_failed_fold_leaves_no_destination_and_no_staging(strata_env, monkeypatc
+     work = scratch / "versions" / "night-2"
+     work.mkdir(parents=True)
+     adapter = work / "adapter.gguf"
+-    adapter.write_bytes(b"fake adapter")
++    _adapter(adapter)
+     destination = work / "scale-1-artifact.gguf"
+ 
+     def failing(argv, **kwargs):
+@@ -139,11 +164,11 @@ def test_failed_fold_leaves_no_destination_and_no_staging(strata_env, monkeypatc
+             config, "gguf-full", adapter, destination, platform_of(store), lambda: None
+         )
+     assert not destination.exists()
+-    assert not list(scratch.glob(".scale-1-artifact-*"))
++    assert not list(scratch.glob(".strata-fold-*"))
+     assert not (work / "scale-1-artifact.fold.json").exists()
+ 
+ 
+-def test_without_a_fold_tool_the_old_export_path_is_used(strata_env, monkeypatch):
++def test_without_a_fold_tool_strata_refuses_generic_fallback(strata_env, monkeypatch):
+     _, _, store, config = strata_env
+     config.strata_fold_tool = ""
+     monkeypatch.delenv("SONGE_STRATA_FOLD_TOOL", raising=False)
+@@ -151,7 +176,7 @@ def test_without_a_fold_tool_the_old_export_path_is_used(strata_env, monkeypatch
+     work = scratch / "versions" / "night-3"
+     work.mkdir(parents=True)
+     adapter = work / "adapter.gguf"
+-    adapter.write_bytes(b"fake adapter")
++    _adapter(adapter)
+     destination = work / "scale-1-artifact.gguf"
+     folded, exported = [], []
+     monkeypatch.setattr(fuse, "strata_fold", lambda *a, **k: folded.append(a))
+@@ -159,9 +184,115 @@ def test_without_a_fold_tool_the_old_export_path_is_used(strata_env, monkeypatch
+         "songe.artifacts.export",
+         lambda *a, **k: (exported.append(a), destination)[1],
+     )
+-    out = fuse.export_candidate(
+-        config, "gguf-full", adapter, destination, platform_of(store), lambda: None
+-    )
+-    assert not folded
+-    assert exported
+-    assert out == destination
++    with pytest.raises(ValueError, match="strata_fold_tool"):
++        fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), lambda: None)
++    assert not folded and not exported and not destination.exists()
++
++
++def test_full_shard_disk_budget_and_missing_shard(strata_env, monkeypatch):
++    _, _, store, config = strata_env
++    base = fuse.strata_base(config)
++    shards = fuse.strata_shards(base)
++    adapter = _adapter(store.root / "adapter.gguf")
++    assert fuse._strata_fold_bytes(base, adapter) >= sum(s.stat().st_size for s in shards)
++    shards[1].unlink()
++    with pytest.raises(FileNotFoundError):
++        fuse.strata_base(config)
++
++
++def test_long_model_names_do_not_collide(strata_env):
++    _, _, _, config = strata_env
++    path = Path(config.model).parent / ("Qwen3.8-Flash-Next-" + "LONG-NAME-" * 6 + ".gguf")
++    path.write_bytes(b"base")
++    config.model = str(path)
++    one = fuse.strata_version_name(config, Path("night-1/scale-1-artifact.gguf"))
++    two = fuse.strata_version_name(config, Path("night-2/scale-1-artifact.gguf"))
++    assert len(one) == len(two) == 64 and one != two
++
++
++def test_existing_destination_or_conflict_is_never_replaced(strata_env, monkeypatch):
++    _, _, store, config = strata_env
++    scratch = storage.artifact_root(config, store)
++    work = scratch / "night"
++    work.mkdir()
++    adapter = _adapter(work / "adapter.gguf")
++    destination = work / "folded.gguf"
++    destination.write_bytes(b"untouchable")
++    with pytest.raises(RuntimeError, match="belongs to another run"):
++        fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), lambda: None)
++    assert destination.read_bytes() == b"untouchable"
++    destination.unlink()
++    def racing(argv, **kwargs):
++        Path(argv[3]).write_bytes(b"candidate")
++        destination.write_bytes(b"winner")
++        return SimpleNamespace(returncode=0, stderr=None)
++    monkeypatch.setattr(fuse.subprocess, "run", racing)
++    with pytest.raises(FileExistsError):
++        fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), lambda: None)
++    assert destination.read_bytes() == b"winner"
++    assert not owned_marker(destination).exists()
++    assert not (work / "folded.fold.json").exists()
++    assert not list(scratch.glob(".strata-fold-*"))
++
++
++def test_cancelled_fold_never_published(strata_env, monkeypatch):
++    _, _, store, config = strata_env
++    scratch = storage.artifact_root(config, store)
++    adapter = _adapter(store.root / "adapter.gguf")
++    destination = scratch / "night" / "folded.gguf"
++    checks = []
++    def completed(argv, **kwargs):
++        Path(argv[3]).write_bytes(b"candidate")
++        return SimpleNamespace(returncode=0, stderr=None)
++    def cancel():
++        checks.append(1)
++        if len(checks) == 2:
++            raise InterruptedError("paused")
++    monkeypatch.setattr(fuse.subprocess, "run", completed)
++    with pytest.raises(InterruptedError):
++        fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), cancel)
++    assert not destination.exists() and not owned_marker(destination).exists()
++    assert not list(scratch.glob(".strata-fold-*"))
++
++
++def test_peft_candidate_through_real_tool(strata_env):
++    import os
++    import numpy as np
++    from tests.test_peft_gguf import _safetensors
++    tool = os.environ.get("SONGE_STRATA_FOLD_TOOL")
++    if not tool:
++        pytest.skip("Set SONGE_STRATA_FOLD_TOOL for integration test")
++    _, _, store, config = strata_env
++    config.strata_fold_tool = tool
++    scratch = storage.artifact_root(config, store)
++    work = scratch / "versions" / "night-1"
++    work.mkdir(parents=True)
++    adapter = work / "peft"
++    adapter.mkdir()
++    (work / "songe_work.json").write_text(json.dumps({"installation_id": "test-install"}))
++    (adapter / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 4}))
++    stem = "base_model.model.layers.0.self_attn.q_proj"
++    _safetensors(adapter / "adapter_model.safetensors", {
++        stem + ".lora_A.weight": np.ones((4, 8)), stem + ".lora_B.weight": np.ones((6, 4)),
++    })
++    destination = work / "folded.gguf"
++    assert fuse.export_candidate(config, "gguf-full", adapter, destination, platform_of(store), lambda: None) == destination
++    from tests.test_peft_gguf import _matrix
++    np.testing.assert_array_equal(_matrix(destination, "blk.0.attn_q.weight"), np.full((6, 8), 4.0))
++    np.testing.assert_array_equal(_matrix(destination, "blk.1.attn_q.weight"), np.zeros((6, 8)))
++    assert json.loads(owned_marker(destination).read_text())["installation_id"] == "test-install"
++    assert json.loads((work / "folded.fold.json").read_text())["adapter"] == str(adapter)
++    assert not list(scratch.glob(".strata-adapter-*"))
++    assert not list(scratch.glob(".strata-fold-*"))
++    remove_owned(destination, "test-install")
++    assert not destination.exists()
++
++
++def test_refuses_a_shard_named_output(strata_env):
++    _, _, store, config = strata_env
++    scratch = storage.artifact_root(config, store)
++    adapter = _adapter(store.root / "adapter.gguf")
++    output = scratch / "night" / "candidate-00001-of-00002.gguf"
++    with pytest.raises(ValueError, match="single-file"):
++        fuse.export_candidate(config, "gguf-full", adapter, output, platform_of(store), lambda: None)
++    assert not output.exists()

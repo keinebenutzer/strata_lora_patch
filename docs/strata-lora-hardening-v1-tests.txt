@@ -1,0 +1,136 @@
+Compiler:
+g++ (Debian 14.2.0-19) 14.2.0
+Python 3.13.5
+--- Original LoRA arithmetic test ---
+folded 2 tensors
+blk.0.attn_k.weight 0 512
+blk.0.attn_q.weight 8 136
+ 
+OK attn_q (Q8_0 fold bit-exact, 128 values)
+OK attn_k (F32 fold bit-exact, 128 values)
+OK expert adapter refused: lora_check: apply_lora: 'blk.0.ffn_up_exps.weight' is frozen (embeddings are stored transposed, experts stay as they are
+OK shape mismatch caught: lora_check: apply_lora: shape mismatch on 'blk.0.attn_q.weight' (model 32x4, adapter 16x4 / 4x4)
+RESULT: ALL OK
+--- Roundtrip and expanded hardening tests ---
+OK KVs survived (architecture, block_count, alignment, name)
+OK 3 tensors written
+OK expert tensor copied byte-identical (frozen)
+OK attn_k F32 fold bit-exact
+OK attn_q Q8_0 fold within requant noise (max diff 3.913e-03, tol 4.903e-03)
+RESULT: ALL OK
+OK hardening: two shards, all scalar/array types, exact metadata, name override, split keys removed
+OK hardening: untouched F16, IQ3_S, Q2_0, F32 tensors and original ranks preserved byte for byte
+OK hardening: target-only F16->Q8_0 and BF16->F32 fold matches independent arithmetic
+OK hardening: successful export leaves sources unchanged and no temporary files
+OK hardening: ordinary engine loader reloads merged file with the same folded and untouched values
+OK hardening: diagnostic refuses existing dump
+OK hardening: no overwrite: existing output
+OK hardening: no overwrite: first source shard
+OK hardening: no overwrite: second source shard
+OK hardening: no overwrite: adapter input
+OK hardening: no overwrite through hard link
+OK hardening: no overwrite through symlink
+OK hardening: no overwrite through dangling symlink
+OK hardening: all existing paths and source bytes survived refusal
+OK hardening: missing alpha
+OK hardening: zero alpha
+OK hardening: negative alpha
+OK hardening: NaN alpha
+OK hardening: infinite alpha
+OK hardening: alpha too large for F32
+OK hardening: alpha underflow
+OK hardening: bool alpha
+OK hardening: array alpha
+OK hardening: empty adapter
+OK hardening: orphan A
+OK hardening: orphan B
+OK hardening: unknown adapter tensor
+OK hardening: unknown target
+OK hardening: frozen embedding
+OK hardening: frozen expert
+OK hardening: F16 adapter unsupported
+OK hardening: architecture mismatch
+OK hardening: non-finite adapter data
+OK hardening: non-finite folded weight
+OK hardening: Q8_0 range overflow
+OK hardening: wrong GGUF version
+OK hardening: duplicate metadata
+OK hardening: truncated array
+OK hardening: duplicate tensor
+OK hardening: overlapping payloads
+OK hardening: misaligned payload
+OK hardening: incomplete quantized row
+OK hardening: renamed incomplete shard
+OK hardening: non-finite base target
+OK hardening: wrong shard index
+OK hardening: wrong shard count
+OK hardening: wrong total tensor count
+OK hardening: duplicate tensor across shards
+OK hardening: conflicting shard metadata
+OK hardening: missing shard
+OK hardening: output must have a single-file name
+OK hardening: injected file-size limit (write/flush failure cleans temporary file)
+OK hardening: two writers, exactly one complete result, no clobber
+HARDENING RESULT: ALL OK (53 checks)
+--- Upstream GGUF parser and rope tests ---
+ok   valid: n_dims 2, ne 8 x 3, 96 bytes
+ok   keys: string, float and integer metadata read back
+ok   rope_none_at_all: x0.000000 from 0
+ok   rope_yarn: x4.000000 from 32768
+ok   rope_yarn_no_orig: x2.000000 from 0
+ok   rope_yarn_factor_1: x0.000000 from 0
+ok   rope_none_with_factor: x0.000000 from 0
+ok   rope_linear_factor_1: x0.000000 from 0
+ok   rope_yarn_default_betas: x2.000000 from 0
+ok   rope_bare_factor: fnx: the model scales its rotary linear x4.000000 (a.rope.scaling.factor, no rope.scaling.type: llama.cpp takes that as linear); sFNX follows yarn only
+ok   rope_bare_scale_linear: fnx: the model scales its rotary linear x2.000000 (a.rope.scale_linear, no rope.scaling.type: llama.cpp takes that as linear); sFNX follows yarn only
+ok   rope_linear_4: fnx: the model scales its rotary linear x4.000000 (a.rope.scaling.factor); sFNX follows yarn only
+ok   rope_longrope: fnx: the model's rope scaling is longrope; sFNX follows none, yarn, and linear only unscaled
+ok   rope_compress: fnx: a.rope.scaling.factor 0.500000 would compress the rotary, which sFNX does not follow
+ok   rope_beta_fast_16: fnx: the model sets a.rope.scaling.yarn_beta_fast 16.000000; sFNX's rotary follows only 32.000000
+ok   rope_log_mul: fnx: the model sets a.rope.scaling.yarn_log_multiplier 0.100000; sFNX's rotary follows only 0.000000
+ok   rope_attn_factor: fnx: the model sets a.rope.scaling.attn_factor 0.500000; sFNX's rotary follows only 1.000000
+ok   rope_section_order: fnx: the model's rope.section_order is tzyx; sFNX's M-RoPE follows tyxz
+ok   dims0: gguf: tensor w has 0 dimensions in /tmp/fnx_gguf_test_dims0.gguf (1 to 4 allowed)
+ok   dims5: gguf: tensor w has 5 dimensions in /tmp/fnx_gguf_test_dims5.gguf (1 to 4 allowed)
+ok   dims_huge: gguf: tensor w has 4294967295 dimensions in /tmp/fnx_gguf_test_dims_huge.gguf (1 to 4 allowed)
+ok   ne_zero: gguf: tensor w has size 0 in dimension 1 in /tmp/fnx_gguf_test_ne_zero.gguf
+ok   ne_negative: gguf: tensor w has size 18446744073709551615 in dimension 0 in /tmp/fnx_gguf_test_ne_negative.gguf
+ok   count_overflow: gguf: tensor w's element count overflows in /tmp/fnx_gguf_test_count_overflow.gguf
+ok   bytes_overflow: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_bytes_overflow.gguf
+ok   past_end: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_past_end.gguf
+ok   offset_wraps: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_offset_wraps.gguf
+all passed
+--- Upstream serial/parallel load conversion ---
+gguf: 74 dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)
+gguf: 74 dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)
+convert_parallel_test: 240 checks, 0 failed
+--- FNX_27B=1 compile and parser checks ---
+ok   valid: n_dims 2, ne 8 x 3, 96 bytes
+ok   keys: string, float and integer metadata read back
+ok   rope_none_at_all: x0.000000 from 0
+ok   rope_yarn: x4.000000 from 32768
+ok   rope_yarn_no_orig: x2.000000 from 0
+ok   rope_yarn_factor_1: x0.000000 from 0
+ok   rope_none_with_factor: x0.000000 from 0
+ok   rope_linear_factor_1: x0.000000 from 0
+ok   rope_yarn_default_betas: x2.000000 from 0
+ok   rope_bare_factor: fnx: the model scales its rotary linear x4.000000 (a.rope.scaling.factor, no rope.scaling.type: llama.cpp takes that as linear); sFNX follows yarn only
+ok   rope_bare_scale_linear: fnx: the model scales its rotary linear x2.000000 (a.rope.scale_linear, no rope.scaling.type: llama.cpp takes that as linear); sFNX follows yarn only
+ok   rope_linear_4: fnx: the model scales its rotary linear x4.000000 (a.rope.scaling.factor); sFNX follows yarn only
+ok   rope_longrope: fnx: the model's rope scaling is longrope; sFNX follows none, yarn, and linear only unscaled
+ok   rope_compress: fnx: a.rope.scaling.factor 0.500000 would compress the rotary, which sFNX does not follow
+ok   rope_beta_fast_16: fnx: the model sets a.rope.scaling.yarn_beta_fast 16.000000; sFNX's rotary follows only 32.000000
+ok   rope_log_mul: fnx: the model sets a.rope.scaling.yarn_log_multiplier 0.100000; sFNX's rotary follows only 0.000000
+ok   rope_attn_factor: fnx: the model sets a.rope.scaling.attn_factor 0.500000; sFNX's rotary follows only 1.000000
+ok   rope_section_order: fnx: the model's rope.section_order is tzyx; sFNX's M-RoPE follows tyxz
+ok   dims0: gguf: tensor w has 0 dimensions in /tmp/fnx_gguf_test_dims0.gguf (1 to 4 allowed)
+ok   dims5: gguf: tensor w has 5 dimensions in /tmp/fnx_gguf_test_dims5.gguf (1 to 4 allowed)
+ok   dims_huge: gguf: tensor w has 4294967295 dimensions in /tmp/fnx_gguf_test_dims_huge.gguf (1 to 4 allowed)
+ok   ne_zero: gguf: tensor w has size 0 in dimension 1 in /tmp/fnx_gguf_test_ne_zero.gguf
+ok   ne_negative: gguf: tensor w has size 18446744073709551615 in dimension 0 in /tmp/fnx_gguf_test_ne_negative.gguf
+ok   count_overflow: gguf: tensor w's element count overflows in /tmp/fnx_gguf_test_count_overflow.gguf
+ok   bytes_overflow: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_bytes_overflow.gguf
+ok   past_end: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_past_end.gguf
+ok   offset_wraps: gguf: tensor w runs past the end of /tmp/fnx_gguf_test_offset_wraps.gguf
+all passed

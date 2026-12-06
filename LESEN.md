@@ -55,6 +55,27 @@ Patch **nicht** enthalten, sie laedt nur die fertige Datei.
 - Bei Shard-Modellen (native_experts.txt zeigt auf Original-Shards): die
   Original-Shards neben der gefalteten Datei lassen (Symlinks genuegen).
 
+## Doku und Begleitmaterial
+
+- `docs/STRATA-LoRA-upstream-proposal.md`: Upstream-Vorschlag (englisch,
+  Validierungsdaten vom 06.12.2026: Real-Fold eines 78-GiB-Zwei-Shard-Modells
+  auf 4x RTX A4000, nativer Reload und Inferenz mit gefaltetem Modell,
+  53/53 Haertungspruefungen, Songe-Integrationstests gegen das echte
+  C++-Werkzeug).
+- `docs/strata-lora-hardening-v1-tests.txt`: Beschreibung der
+  Haertungspruefungen.
+- `tools/create-lora-smoke-adapter-v2.py`: erzeugt einen synthetischen
+  Rank-4-Smoke-Adapter gegen den Tensor-Index eines echten Modells.
+- `songe/songe-strata-lora-correction-v1.patch`: Korrektur-Patch fuer die
+  Songe-Seite (Architektur-Metadaten aus der echten Basis, striktes
+  Target-Mapping, LoRA-A-Spaltenpermutation der Linear-Attention-Output-
+  Projektion, F32/F16/BF16-Faktor-Konvertierung, Shard-Findung, Platz-
+  abrechnung, geschuetztes Veroeffentlichen). Laeuft gegen diesen LoRA-Patch;
+  in unserer Songe-Lane integriert und bewiesen (36/36 Tests, davon drei
+  Integrations-Tests gegen das echte gehaertete `lora_gguf_patch`).
+  Hinweis: die im Vorschlag erwaehnte `songe-strata-lora-correction-v1-tests.txt`
+  liegt noch nicht vor.
+
 ## Herkunft
 
 Entstanden als Ast `agent/hermes-lora` auf Upstream-main 209be8e61 (Engine 0.1.75.2). End-to-end bewiesen: Real-Fold
