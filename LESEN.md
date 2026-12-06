@@ -1,0 +1,54 @@
+# LoRA-Faltung fuer Strata-Split (Patch)
+
+LoRA-Adapter werden auf GGUF-Ebene ins Modell **gefaltet** — der Serve braucht
+danach keine LoRA-Kenntnis, er laedt eine normale GGUF-Datei. Das ersetzt das
+torch-basierte Fusen und funktioniert auf Quantisaten (IQ3_S, IQ3_XXS, …):
+gemischte IQ-Dateien werden beim Laden intern konvertiert, Q8_0/F32-Basen
+bleiben bit-exakt.
+
+## Was der Patch fuegt hinzu (6 Dateien, +657/−9)
+
+- `engine/src/split/src/gguf.{cpp,hpp}`: `Gguf::apply_lora` (Faltung, dichte
+  Tensoren), `Gguf::write_gguf` (GGUF-Schreiber, erhaelt Tokenizer-Arrays,
+  wirft Shard-Buchhaltung weg), `Gguf::set_str` (Metadata setzen).
+- `engine/src/split/tools/lora_check.cpp`: f32-Dumps zum Vergleich Original
+  vs. gefaltet (auch mit leerem Adapter = Werttreue-Beweis).
+- `engine/src/split/tools/lora_gguf_patch.cpp`: das Werkzeug.
+  `lora_gguf_patch BASIS_SHARD ADAPTER OUT [MODEL_NAME]` —
+  `MODEL_NAME` schreibt `general.name`, damit eine gefaltete Traum-Version
+  unter eigenem Namen adressierbar ist (Engine >= 0.1.66 prueft Modellnamen).
+- `engine/tests/split/lora_synth.py`, `lora_roundtrip.py`: synthetische
+  Bit-exakt-Tests (brauchen nur `uv`).
+
+## Anwenden
+
+    ./apply_patch.sh check ~/strata     # prueft nur
+    ./apply_patch.sh apply ~/strata     # wendet an (uncommitted)
+    ./build_tools.sh  ~/strata          # baut engine/build-tools/{lora_check,lora_gguf_patch}
+    ./run_tests.sh    ~/strata          # beide Tests müssen RESULT: ALL OK sagen
+
+Basis: `lora/BASE.txt`. Upstream aendert `gguf.cpp/.hpp` seit v0.2.21 nicht
+mehr — der Patch laeuft daher auch auf deutlich neueren Staenden. Pruefen
+kostet eine Sekunde: `apply_patch.sh check`.
+
+Optional kompiliert der Patch auch in die volle Split-Engine
+(`-DSTRATA_BUILD_SPLIT=ON -DSTRATA_SPLIT_CARDS=4 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared`,
+Ziel `strata-split-4`; danach zeigt `nm -C <binary> | grep apply_lora` ihn).
+Zum Falten selbst reicht das eigenstaendige Werkzeug — die Engine muss den
+Patch **nicht** enthalten, sie laedt nur die fertige Datei.
+
+## Grenzen (absichtsvoll)
+
+- Nur dichte Tensoren. MoE-Experten (`*_exps.weight`), `token_embd` und
+  `output` werden von `apply_lora` verweigert (Print "frozen").
+- Basistensoren: Q8_0/F32 direkt; gemischte IQ-Dateien (IQ2_S/IQ3_XXS/IQ3_S/
+  Q2_0) werden beim Laden konvertiert. Reine Q4_K_M-Basen werden abgelehnt.
+- Ein Fold schreibt eine Vollgroessen-Kopie der Basis — Platz vorher pruefen.
+- Bei Shard-Modellen (native_experts.txt zeigt auf Original-Shards): die
+  Original-Shards neben der gefalteten Datei lassen (Symlinks genuegen).
+
+## Herkunft
+
+Ast `agent/hermes-lora` in Gitea `pott/strata_lokal` (Tip 84a03a7c8 auf
+Upstream-main 209be8e61, Engine 0.1.75.2). End-to-end bewiesen: Real-Fold
+(168 Tensoren) + gepaartes Gate gegen einen laufenden Serve.

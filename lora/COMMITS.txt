@@ -1,0 +1,5 @@
+84a03a7c8 review-haertung (opencode-Befunde): 4D-Guard in apply_lora (W2), num[12] in Shard-Format (W4); B1/B2/W1 als Fehlalarm verifiziert (ne[4]={1,1,1,1} in gguf.hpp:38), B3 byte-exakt bestaetigt (f2h round-nearest-even == struct.pack e, 128-Wert-Vergleich 0 Abweichungen)
+114849eb1 write_gguf: write true tensor rank (strip trailing 1s) so 1-D norms stay 1-D for transformers GGUF loader
+e0fad906a split: lora_gguf_patch takes an optional MODEL_NAME via new Gguf::set_str: a folded dream version writes its own general.name so the engine's model-name check (0.1.66) separates it from the base
+647aa9cc4 split: keep str_arrays_ unconditional + write_gguf restores tokenizer arrays, drops split.* shard bookkeeping (core loader would demand missing shards)
+78c027dac split: LoRA at load (Gguf::apply_lora) + GGUF writer (Gguf::write_gguf) + tools lora_check/lora_gguf_patch + synthetic bit-exact tests
