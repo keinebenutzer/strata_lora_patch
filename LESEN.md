@@ -6,19 +6,27 @@ torch-basierte Fusen und funktioniert auf Quantisaten (IQ3_S, IQ3_XXS, …):
 gemischte IQ-Dateien werden beim Laden intern konvertiert, Q8_0/F32-Basen
 bleiben bit-exakt.
 
-## Was der Patch fuegt hinzu (6 Dateien, +657/−9)
+## Was der Patch fuegt hinzu (7 Dateien, +1302/−31)
 
 - `engine/src/split/src/gguf.{cpp,hpp}`: `Gguf::apply_lora` (Faltung, dichte
   Tensoren), `Gguf::write_gguf` (GGUF-Schreiber, erhaelt Tokenizer-Arrays,
   wirft Shard-Buchhaltung weg), `Gguf::set_str` (Metadata setzen).
+  Gehaertet (Haertung v1, 53 Pruefungen): Überschreibschutz auf Output und
+  alle Quell-Shards (auch via Hardlink/Symlink), Alpha-Validierung
+  (fehlt/0/negativ/NaN/Inf/Underflow/bool/Array), Adapter-Integritaet
+  (leer, Waisen, unbekannte Namen, F16, nicht-finite Daten), Shard-Integritaet
+  (Index/Anzahl/Tensor-Zaehlung/Duplikate/Konflikte/Fehlstellen),
+  Q8-Range-Check, GGUF-Versions-Check, atomare Schreibung mit
+  Aufraeumen bei Schreibfehler, Parallel-Schreiber ohne Clobber.
 - `engine/src/split/tools/lora_check.cpp`: f32-Dumps zum Vergleich Original
   vs. gefaltet (auch mit leerem Adapter = Werttreue-Beweis).
 - `engine/src/split/tools/lora_gguf_patch.cpp`: das Werkzeug.
   `lora_gguf_patch BASIS_SHARD ADAPTER OUT [MODEL_NAME]` —
   `MODEL_NAME` schreibt `general.name`, damit eine gefaltete Traum-Version
   unter eigenem Namen adressierbar ist (Engine >= 0.1.66 prueft Modellnamen).
-- `engine/tests/split/lora_synth.py`, `lora_roundtrip.py`: synthetische
-  Bit-exakt-Tests (brauchen nur `uv`).
+- `engine/tests/split/lora_synth.py`, `lora_roundtrip.py`,
+  `lora_hardening.py`: synthetische Bit-exakt-Tests plus 53
+  Haertungspruefungen (brauchen nur `uv`).
 
 ## Anwenden
 

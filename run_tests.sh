@@ -8,4 +8,5 @@ TOOL="engine/build-tools"
 [[ -x "$TOOL/lora_check" && -x "$TOOL/lora_gguf_patch" ]] || { echo "Erst build_tools.sh laufen lassen." >&2; exit 1; }
 uv run engine/tests/split/lora_synth.py "$TOOL/lora_check"
 uv run engine/tests/split/lora_roundtrip.py "$TOOL/lora_gguf_patch"
-echo "BEIDE TESTS BESTANDEN"
+uv run engine/tests/split/lora_hardening.py "$TOOL/lora_gguf_patch"
+echo "ALLE DREI TESTS BESTANDEN"

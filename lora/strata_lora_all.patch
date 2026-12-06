@@ -1,128 +1,444 @@
 diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
-index 7a00761af..1a26b9cfd 100644
+index 7a00761af..363e63b52 100644
 --- a/engine/src/split/src/gguf.cpp
 +++ b/engine/src/split/src/gguf.cpp
-@@ -122,7 +122,7 @@ Gguf::Gguf(const std::string& first) {
-     if (std::regex_match(first, m, split)) {
-         const int n = std::stoi(m[4]);
-         for (int i = 1; i <= n; ++i) {
+@@ -6,6 +6,8 @@
+ #endif
+ #include <windows.h>
+ #include <malloc.h>
++#include <io.h>
++#include <fcntl.h>
+ #else
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -23,6 +25,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cmath>
++#include <filesystem>
++#include <limits>
+ #include <regex>
+ #include <stdexcept>
+ 
+@@ -66,15 +71,20 @@ struct Cur {
+     const uint8_t* p;
+     const uint8_t* end;
+     template <typename T> T get() {
+-        if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
++        if (sizeof(T) > (size_t) (end - p)) throw std::runtime_error("gguf: truncated header");
+         T v;
+         std::memcpy(&v, p, sizeof(T));
+         p += sizeof(T);
+         return v;
+     }
++    void skip(uint64_t n) {
++        if (n > (uint64_t) (end - p)) throw std::runtime_error("gguf: truncated value");
++        p += n;
++    }
++    void skip_str() { skip(get<uint64_t>()); }
+     std::string str() {
+         const uint64_t n = get<uint64_t>();
+-        if (p + n > end) throw std::runtime_error("gguf: truncated string");
++        if (n > (uint64_t) (end - p)) throw std::runtime_error("gguf: truncated string");
+         std::string s((const char*) p, n);
+         p += n;
+         return s;
+@@ -116,20 +126,38 @@ static int convert_threads(int jobs) {
+     return std::max(1, std::min(n, jobs));
+ }
+ 
+-Gguf::Gguf(const std::string& first) {
+-    std::smatch m;
+-    static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
+-    if (std::regex_match(first, m, split)) {
+-        const int n = std::stoi(m[4]);
+-        for (int i = 1; i <= n; ++i) {
 -            char num[8];
-+            char num[12];
-             std::snprintf(num, sizeof num, "%05d", i);
-             load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
+-            std::snprintf(num, sizeof num, "%05d", i);
+-            load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
++static bool is_mixed_type(uint32_t type) {
++    return type == T_IQ2_S || type == T_IQ3_XXS || type == T_IQ3_S || type == T_Q2_0;
++}
++
++Gguf::Gguf(const std::string& first, bool for_export) : for_export_(for_export) {
++    try {
++        std::smatch m;
++        static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
++        if (std::regex_match(first, m, split)) {
++            const int n = std::stoi(m[4]);
++            if (n < 1 || std::stoi(m[2]) < 1 || std::stoi(m[2]) > n)
++                throw std::runtime_error("gguf: invalid shard filename " + first);
++            expected_shards_ = n;
++            for (int i = 1; i <= n; ++i) {
++                char num[12];
++                std::snprintf(num, sizeof num, "%05d", i);
++                load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
++            }
++        } else {
++            load_shard(first, true);
          }
-@@ -261,14 +261,13 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+-    } else {
+-        load_shard(first, true);
++        if (for_export_) {
++            if (expected_tensors_set_ && expected_tensors_ != tensors_.size())
++                throw std::runtime_error("gguf: split.tensors.count does not match loaded tensors");
++            for (const auto& kv : tensors_) iq_experts_ |= is_mixed_type(kv.second.type);
++        } else {
++            convert_small_tensors();
++        }
++    } catch (...) {
++        close_maps();
++        throw;
+     }
+-    convert_small_tensors();
+ }
+ 
+ // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,
+@@ -139,7 +167,7 @@ Gguf::Gguf(const std::string& first) {
+ void Gguf::convert_small_tensors() {
+     bool mixed = false;
+     for (const auto& kv : tensors_)
+-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
++        mixed |= is_mixed_type(kv.second.type);
+     iq_experts_ = mixed;
+     if (!mixed) return;
+     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
+@@ -196,7 +224,9 @@ void Gguf::convert_small_tensors() {
+     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+ }
+ 
+-Gguf::~Gguf() {
++Gguf::~Gguf() { close_maps(); }
++
++void Gguf::close_maps() noexcept {
+     for (Map& mp : maps_) {
+ #ifdef _WIN32
+         if (mp.base) UnmapViewOfFile(mp.base);
+@@ -207,6 +237,7 @@ Gguf::~Gguf() {
+         if (mp.fd >= 0) close(mp.fd);
+ #endif
+     }
++    maps_.clear();
+ }
+ 
+ void Gguf::load_shard(const std::string& path, bool meta) {
+@@ -239,62 +270,106 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+     mp.fd = open(path.c_str(), O_RDONLY);
+     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
+     struct stat st;
+-    fstat(mp.fd, &st);
++    if (fstat(mp.fd, &st) != 0 || st.st_size <= 0 || (uint64_t) st.st_size > SIZE_MAX) {
++        close(mp.fd);
++        throw std::runtime_error("gguf: cannot stat " + path);
++    }
+     mp.size = (size_t) st.st_size;
+     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
+-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
++    if (mp.base == MAP_FAILED) {
++        close(mp.fd);
++        throw std::runtime_error("gguf: mmap failed for " + path);
++    }
+ #endif
+     maps_.push_back(mp);
+     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
+     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
+-    c.get<uint32_t>();
++    const uint32_t version = c.get<uint32_t>();
++    if (for_export_ && version != 3)
++        throw std::runtime_error("gguf: export supports little-endian GGUF v3 only: " + path);
+     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
+     uint64_t align = 32;
++    std::set<std::string> shard_keys;
+     for (uint64_t i = 0; i < n_kv; ++i) {
+         const std::string key = c.str();
+-        if (meta) keys_.insert(key);
++        const bool split_key = key.compare(0, 6, "split.") == 0;
++        if (for_export_ && !shard_keys.insert(key).second)
++            throw std::runtime_error("gguf: duplicate metadata key " + key + " in " + path);
++        const bool keep = meta || (for_export_ && !split_key && !keys_.count(key) && key != "general.alignment");
++        if (keep) keys_.insert(key);
++        const uint8_t* raw_begin = c.p;
+         const uint32_t vt = c.get<uint32_t>();
++        if (for_export_ && (key == "general.alignment" || key == "split.no" || key == "split.count" || key == "split.tensors.count") &&
++            !(vt <= 5 || vt == 10 || vt == 11))
++            throw std::runtime_error("gguf: expected integer metadata for " + key);
+         if (vt == 8) {
+             std::string v = c.str();
+-            if (meta) strs_[key] = std::move(v);
++            if (keep) strs_[key] = std::move(v);
+         } else if (vt == 9) {
              const uint32_t et = c.get<uint32_t>();
              const uint64_t n = c.get<uint64_t>();
              if (et == 8) {
 -#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
--                if (meta && key == "tokenizer.ggml.tokens") {
-+                if (meta) {   // keep every string array (tokenizer tokens/merges, tags) so write_gguf can restore them
++                if (n > (uint64_t) (c.end - c.p) / 8)
++                    throw std::runtime_error("gguf: truncated string array " + key);
++#if FNX_27B
+                 if (meta && key == "tokenizer.ggml.tokens") {
                      std::vector<std::string> v(n);
                      for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
                      str_arrays_[key] = std::move(v);
--                } else
--#endif
+                 } else
+ #endif
 -                for (uint64_t k = 0; k < n; ++k) c.str();
-+                } else {
-+                    for (uint64_t k = 0; k < n; ++k) c.str();
-+                }
++                for (uint64_t k = 0; k < n; ++k) c.skip_str();
              } else {
                  const int sz = scalar_size(et);
-                 if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
-@@ -616,4 +615,166 @@ void Stager::abort(const std::string& why) {
+-                if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
+-                if (meta && et != 6 && et != 12) {
++                if (sz < 0) throw std::runtime_error("gguf: nested or unknown array in " + key);
++                if (n > (uint64_t) (c.end - c.p) / (uint64_t) sz)
++                    throw std::runtime_error("gguf: truncated array " + key);
++                if (keep && et != 6 && et != 12) {
+                     std::vector<int64_t> v(n);
+                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
+                     int_arrays_[key] = std::move(v);
+                 } else {
+-                    c.p += n * (uint64_t) sz;
++                    c.skip(n * (uint64_t) sz);
+                 }
+             }
+         } else if (vt == 6) {
+             const float v = c.get<float>();
+-            if (meta) floats_[key] = v;
++            if (keep) floats_[key] = v;
+         } else if (vt == 12) {
+             const double v = c.get<double>();
+-            if (meta) floats_[key] = v;
++            if (keep) floats_[key] = v;
+         } else {
+             const int64_t v = read_int(c, vt);
+-            if (meta) ints_[key] = v;
++            if (keep) ints_[key] = v;
+             if (key == "general.alignment") {
+-                if (v < 1) throw std::runtime_error("gguf: general.alignment " + std::to_string(v) + " in " + path);
++                if (v < 1 || (for_export_ && (v > 1048576 || v % 8)))
++                    throw std::runtime_error("gguf: invalid general.alignment " + std::to_string(v) + " in " + path);
+                 align = (uint64_t) v;
+             }
++            if (for_export_) {
++                if (key == "split.no" && v != (int64_t) maps_.size() - 1)
++                    throw std::runtime_error("gguf: split.no does not match shard filename: " + path);
++                if (key == "split.count" && v != expected_shards_)
++                    throw std::runtime_error("gguf: split.count does not match shard filename: " + path);
++                if (key == "split.tensors.count") {
++                    if (v < 0 || (expected_tensors_set_ && expected_tensors_ != (uint64_t) v))
++                        throw std::runtime_error("gguf: inconsistent split.tensors.count: " + path);
++                    expected_tensors_ = (uint64_t) v;
++                    expected_tensors_set_ = true;
++                }
++            }
++        }
++        // Preserve the exact type and bytes, including float arrays, uint64 and bool. The output uses
++        // the first shard's alignment. Unique metadata on subsequent shards is retained as well.
++        if (for_export_ && !split_key && (meta || key != "general.alignment")) {
++            const RawKv raw{raw_begin, (size_t) (c.p - raw_begin)};
++            auto ins = raw_kvs_.emplace(key, raw);
++            if (!ins.second && (ins.first->second.size != raw.size ||
++                                std::memcmp(ins.first->second.data, raw.data, raw.size) != 0))
++                throw std::runtime_error("gguf: conflicting metadata across shards: " + key);
+         }
+     }
++    if (meta && for_export_) export_align_ = align;
+     std::vector<Tensor> ts;
+     std::vector<uint64_t> offs;
+     for (uint64_t i = 0; i < n_t; ++i) {
+@@ -317,6 +392,8 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+         ts.push_back(t);
+     }
+     const uint64_t data0 = ((uint64_t) (c.p - (const uint8_t*) mp.base) + align - 1) / align * align;
++    std::vector<std::pair<uint64_t, uint64_t>> ranges;
++    if (for_export_) ranges.reserve(ts.size());
+     for (size_t i = 0; i < ts.size(); ++i) {
+         Tensor& t = ts[i];
+         const TypeInfo ti = type_info(t.type);
+@@ -325,16 +402,27 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+         for (int d = 0; d < 4; ++d)
+             if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
++        if (for_export_ && ((uint64_t) t.ne[0] % ti.block || offs[i] % align))
++            throw std::runtime_error("gguf: invalid tensor block size or alignment: " + t.name);
+         if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+             __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
+             end > mp.size)
+             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
++        if (for_export_) ranges.emplace_back(data0 + offs[i], end);
+         t.nbytes = (size_t) nbytes;
+         t.data = (const uint8_t*) mp.base + data0 + offs[i];
+         t.shard = (int) maps_.size() - 1;
+         t.offset = data0 + offs[i];
++        if (for_export_ && tensors_.count(t.name))
++            throw std::runtime_error("gguf: duplicate tensor " + t.name + " in " + path);
+         tensors_[t.name] = t;
+     }
++    if (for_export_) {
++        std::sort(ranges.begin(), ranges.end());
++        for (size_t i = 1; i < ranges.size(); ++i)
++            if (ranges[i].first < ranges[i - 1].second)
++                throw std::runtime_error("gguf: overlapping tensor payloads in " + path);
++    }
+ }
+ 
+ const Tensor* Gguf::find(const std::string& name) const {
+@@ -616,4 +704,316 @@ void Stager::abort(const std::string& why) {
      cv_.notify_all();
  }
  
 +void Gguf::set_str(const std::string& key, const std::string& value) {
++    if (!for_export_ || key == "general.alignment" || key.compare(0, 6, "split.") == 0)
++        throw std::runtime_error("set_str: invalid export metadata override: " + key);
 +    strs_[key] = value;
++    ints_.erase(key);
++    floats_.erase(key);
++    int_arrays_.erase(key);
 +    keys_.insert(key);
++    export_strings_[key] = value;
 +}
 +
-+// Writes the model as one GGUF file (declared in gguf.hpp): KVs as read (integers as INT32 when they fit,
-+// floats as FLOAT32 as the model metadata carries them), then the tensor infos, then the bytes: a tensor
-+// converted or folded at load comes from owned_, every other is copied out of its mapping. Data alignment
-+// honors general.alignment (32 by default). Returns the tensor count written.
++namespace {
++// An exclusive temporary file in the destination directory. Publish only after all writes, flush, sync
++// and close have succeeded. Neither an existing target nor a racing writer can be overwritten.
++class ExportFile {
++public:
++    explicit ExportFile(const std::string& path) : path_(path) {
++        if (std::filesystem::symlink_status(path_).type() != std::filesystem::file_type::not_found)
++            throw std::runtime_error("write_gguf: output already exists: " + path_);
++#ifdef _WIN32
++        for (int i = 0; i < 100; ++i) {
++            tmp_ = path_ + ".tmp." + std::to_string(GetCurrentProcessId()) + "." +
++                   std::to_string(GetTickCount64()) + "." + std::to_string(i);
++            HANDLE h = CreateFileA(tmp_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++            if (h == INVALID_HANDLE_VALUE) {
++                const DWORD err = GetLastError();
++                if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) continue;
++                break;
++            }
++            const int fd = _open_osfhandle((intptr_t) h, _O_BINARY | _O_WRONLY);
++            if (fd < 0) CloseHandle(h);
++            else {
++                fp = _fdopen(fd, "wb");
++                if (!fp) _close(fd);
++            }
++            if (!fp) std::remove(tmp_.c_str());
++            break;
++        }
++        if (!fp) throw std::runtime_error("write_gguf: cannot create temporary output: " + tmp_);
++#else
++        dir_ = std::filesystem::path(path_).parent_path().string();
++        if (dir_.empty()) dir_ = ".";
++        tmp_ = path_ + ".tmp.XXXXXX";
++        const int fd = mkstemp(tmp_.data());
++        if (fd < 0) throw std::runtime_error("write_gguf: cannot create temporary output: " + path_);
++        fp = fdopen(fd, "wb");
++        if (!fp) {
++            close(fd);
++            std::remove(tmp_.c_str());
++            throw std::runtime_error("write_gguf: fdopen failed");
++        }
++#endif
++    }
++    ExportFile(const ExportFile&) = delete;
++    ExportFile& operator=(const ExportFile&) = delete;
++    ~ExportFile() {
++        if (fp) std::fclose(fp);
++        if (!tmp_.empty()) std::remove(tmp_.c_str());
++    }
++    void publish() {
++        if (std::fflush(fp) != 0) throw std::runtime_error("write_gguf: flush failed");
++#ifdef _WIN32
++        if (_commit(_fileno(fp)) != 0) throw std::runtime_error("write_gguf: sync failed");
++#else
++        if (fsync(fileno(fp)) != 0) throw std::runtime_error("write_gguf: sync failed");
++#endif
++        FILE* f = fp;
++        fp = nullptr;
++        if (std::fclose(f) != 0) throw std::runtime_error("write_gguf: close failed");
++#ifdef _WIN32
++        if (!MoveFileExA(tmp_.c_str(), path_.c_str(), MOVEFILE_WRITE_THROUGH))
++            throw std::runtime_error("write_gguf: cannot publish output (existing file or filesystem error)");
++#else
++        // link is atomic and refuses an existing path, unlike POSIX rename. Same directory => same filesystem.
++        if (link(tmp_.c_str(), path_.c_str()) != 0)
++            throw std::runtime_error("write_gguf: cannot publish output: " + std::string(std::strerror(errno)));
++        if (std::remove(tmp_.c_str()) != 0)
++            std::fprintf(stderr, "write_gguf: output complete; could not remove temporary link %s\n", tmp_.c_str());
++        else tmp_.clear();
++        // After publication, a directory-sync failure is a durability warning, not a failed export.
++        const int dir_fd = open(dir_.c_str(), O_RDONLY | O_DIRECTORY);
++        if (dir_fd < 0 || fsync(dir_fd) != 0)
++            std::fprintf(stderr, "write_gguf: output complete; could not sync destination directory\n");
++        if (dir_fd >= 0) close(dir_fd);
++        return;
++#endif
++        tmp_.clear();
++    }
++    FILE* fp = nullptr;
++private:
++    std::string path_, tmp_;
++#ifndef _WIN32
++    std::string dir_;
++#endif
++};
++}  // namespace
++
++// Export the original tensors plus the explicitly folded replacements. Do not copy load-time
++// conversions into the file: ordinary inference will perform the same conversions as before.
 +int Gguf::write_gguf(const std::string& path) const {
-+    FILE* fp = std::fopen(path.c_str(), "wb");
-+    if (!fp) throw std::runtime_error("write_gguf: cannot open " + path);
-+    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{fp};
-+    auto put = [&](const void* p, size_t n) { if (std::fwrite(p, 1, n, fp) != n) throw std::runtime_error("write_gguf: write failed"); };
++    if (!for_export_) throw std::runtime_error("write_gguf: open the model in export mode");
++    static const std::regex split_name(R"(.*-\d{5}-of-\d{5}\.gguf$)");
++    if (std::regex_match(path, split_name))
++        throw std::runtime_error("write_gguf: use a single-file output name, not a shard name");
++    bool still_mixed = false;
++    for (const auto& kv : tensors_) still_mixed |= is_mixed_type(kv.second.type);
++    if (iq_experts_ && !still_mixed)
++        throw std::runtime_error("write_gguf: folding removed the mixed-quantization marker needed by the inference loader");
++    ExportFile out(path);
++    uint64_t pos = 0;
++    auto put = [&](const void* p, size_t n) {
++        if (n && std::fwrite(p, 1, n, out.fp) != n) throw std::runtime_error("write_gguf: write failed");
++        if (__builtin_add_overflow(pos, (uint64_t) n, &pos)) throw std::runtime_error("write_gguf: output size overflow");
++    };
 +    auto put_str = [&](const std::string& s) { const uint64_t l = s.size(); put(&l, 8); put(s.data(), l); };
-+    // a written file is one whole model: the splitter's bookkeeping (split.no/count/tensors.count) is dropped,
-+    // the core loader would otherwise demand the remaining shards (native_dense.cpp reads these keys)
-+    auto shard_kv = [](const std::string& k) { return k.compare(0, 6, "split.") == 0; };
-+    const int align = has_key("general.alignment") ? (int) i("general.alignment") : 32;
-+    uint64_t nkv = 0;
-+    for (const auto& kv : ints_) nkv += !shard_kv(kv.first);
-+    for (const auto& kv : floats_) nkv += !shard_kv(kv.first);
-+    for (const auto& kv : strs_) nkv += !shard_kv(kv.first);
-+    for (const auto& kv : int_arrays_) nkv += !shard_kv(kv.first);
-+    nkv += str_arrays_.size();
++    const uint64_t align = export_align_;
++    auto padding = [&](uint64_t n) { return (align - n % align) % align; };
++    const std::vector<uint8_t> zeros((size_t) align, 0);
++    uint64_t nkv = raw_kvs_.size();
++    for (const auto& kv : export_strings_) nkv += !raw_kvs_.count(kv.first);
 +    const uint32_t ver = 3;
 +    const uint64_t nt = tensors_.size();
 +    put("GGUF", 4); put(&ver, 4); put(&nt, 8); put(&nkv, 8);
-+    for (const auto& kv : ints_) {
-+        if (shard_kv(kv.first)) continue;
++    for (const auto& kv : raw_kvs_) {
++        if (export_strings_.count(kv.first)) continue;
 +        put_str(kv.first);
-+        const uint32_t t = (kv.second >= INT32_MIN && kv.second <= INT32_MAX) ? 5u : 11u;
-+        put(&t, 4);
-+        if (t == 5u) { const int32_t v = (int32_t) kv.second; put(&v, 4); } else put(&kv.second, 8);
++        put(kv.second.data, kv.second.size);
 +    }
-+    for (const auto& kv : floats_) {
-+        if (shard_kv(kv.first)) continue;
++    for (const auto& kv : export_strings_) {
 +        put_str(kv.first);
-+        const uint32_t t = 6u; put(&t, 4);
-+        const float v = (float) kv.second; put(&v, 4);
-+    }
-+    for (const auto& kv : strs_) { if (shard_kv(kv.first)) continue; put_str(kv.first); const uint32_t t = 8u; put(&t, 4); put_str(kv.second); }
-+    for (const auto& kv : int_arrays_) {
-+        if (shard_kv(kv.first)) continue;
-+        put_str(kv.first);
-+        const uint32_t t = 9u; put(&t, 4);
-+        bool wide = false;
-+        for (const int64_t v : kv.second) wide |= (v < INT32_MIN || v > INT32_MAX);
-+        const uint32_t elem = wide ? 11u : 5u; put(&elem, 4);
-+        const uint64_t n = kv.second.size(); put(&n, 8);
-+        for (const int64_t v : kv.second) { if (wide) put(&v, 8); else { const int32_t w = (int32_t) v; put(&w, 4); } }
-+    }
-+    for (const auto& kv : str_arrays_) {
-+        put_str(kv.first);
-+        const uint32_t t = 9u; put(&t, 4);
-+        const uint32_t elem = 8u; put(&elem, 4);
-+        const uint64_t n = kv.second.size(); put(&n, 8);
-+        for (const std::string& s : kv.second) put_str(s);
++        const uint32_t t = 8; put(&t, 4); put_str(kv.second);
 +    }
 +    uint64_t off = 0;
 +    for (const auto& kv : tensors_) {
 +        const Tensor& t = kv.second;
 +        put_str(kv.first);
-+        // write the tensor's true rank: trailing 1s are stripped so 1-D norms/biases
-+        // stay 1-D (transformers' GGUF loader rejects [N,1] against its [N] weights)
-+        uint32_t nd = 4u;
-+        while (nd > 1u && t.ne[nd - 1] <= 1u) nd--;
++        const uint32_t nd = (uint32_t) t.n_dims;
++        if (nd < 1 || nd > 4) throw std::runtime_error("write_gguf: invalid tensor rank: " + t.name);
 +        put(&nd, 4);
 +        for (uint32_t d = 0; d < nd; ++d) { const uint64_t v = (uint64_t) t.ne[d]; put(&v, 8); }
 +        put(&t.type, 4); put(&off, 8);
-+        off += (t.nbytes + align - 1) / align * align;
++        if (__builtin_add_overflow(off, (uint64_t) t.nbytes, &off) ||
++            __builtin_add_overflow(off, padding(off), &off))
++            throw std::runtime_error("write_gguf: tensor offsets overflow");
 +    }
-+    long long head_end;
-+    {
-+        long long cur = std::ftell(fp);
-+        head_end = (cur + align - 1) / align * align;
-+    }
-+    {
-+        const std::vector<uint8_t> pad((size_t) (head_end - std::ftell(fp)), 0);
-+        put(pad.data(), pad.size());
-+    }
++    put(zeros.data(), (size_t) padding(pos));
 +    int written = 0;
 +    for (const auto& kv : tensors_) {
 +        const Tensor& t = kv.second;
 +        put(t.data, t.nbytes);
-+        const size_t pad = (align - t.nbytes % align) % align;
-+        if (pad) { const std::vector<uint8_t> z(pad, 0); put(z.data(), pad); }
++        put(zeros.data(), (size_t) padding(t.nbytes));
 +        if (++written % 200 == 0) std::fprintf(stderr, "write_gguf: %d/%llu tensors\n", written, (unsigned long long) nt);
 +    }
++    out.publish();
 +    return written;
 +}
 +
@@ -133,11 +449,38 @@ index 7a00761af..1a26b9cfd 100644
 +    if (!adapter.has_key("general.type") || adapter.s("general.type") != "adapter" ||
 +        !adapter.has_key("adapter.type") || adapter.s("adapter.type") != "lora")
 +        throw std::runtime_error("apply_lora: the adapter file is not a llama.cpp lora adapter");
-+    const float alpha = adapter.has("adapter.lora.alpha") ? (float) adapter.num("adapter.lora.alpha") : 0.f;
-+    int applied = 0;
++    if (!adapter.has("adapter.lora.alpha"))
++        throw std::runtime_error("apply_lora: missing numeric adapter.lora.alpha");
++    const auto alpha_kv = adapter.raw_kvs_.find("adapter.lora.alpha");
++    if (alpha_kv != adapter.raw_kvs_.end()) {
++        uint32_t type;
++        std::memcpy(&type, alpha_kv->second.data, sizeof(type));
++        if (!(type <= 6 || (type >= 10 && type <= 12)))
++            throw std::runtime_error("apply_lora: alpha must be a numeric scalar, not a bool or array");
++    }
++    const double alpha_raw = adapter.num("adapter.lora.alpha");
++    if (!std::isfinite(alpha_raw) || alpha_raw <= 0 || alpha_raw > std::numeric_limits<float>::max())
++        throw std::runtime_error("apply_lora: adapter.lora.alpha must be finite and positive");
++    const float alpha = (float) alpha_raw;
++    if (alpha == 0.f) throw std::runtime_error("apply_lora: alpha underflows F32");
++    if (has_key("general.architecture") && adapter.has_key("general.architecture") &&
++        s("general.architecture") != adapter.s("general.architecture"))
++        throw std::runtime_error("apply_lora: model/adapter architecture mismatch");
++    auto suffix = [](const std::string& name, const char* tail) {
++        return name.size() > 7 && name.compare(name.size() - 7, 7, tail) == 0;
++    };
++    for (const auto& kv : adapter.tensors_) {
++        const std::string& name = kv.first;
++        if (!suffix(name, ".lora_a") && !suffix(name, ".lora_b"))
++            throw std::runtime_error("apply_lora: unsupported adapter tensor " + name);
++        if (suffix(name, ".lora_b") && !adapter.find(name.substr(0, name.size() - 7) + ".lora_a"))
++            throw std::runtime_error("apply_lora: '" + name + "' has no lora_a");
++    }
++    struct Fold { Tensor* target; const Tensor* a; const Tensor* b; uint32_t type; };
++    std::vector<Fold> folds;
 +    for (const auto& kv : adapter.tensors_) {
 +        const std::string& an = kv.first;
-+        if (an.size() < 8 || an.compare(an.size() - 7, 7, ".lora_a") != 0) continue;
++        if (!suffix(an, ".lora_a")) continue;
 +        const std::string base = an.substr(0, an.size() - 7);
 +        const Tensor* a = &kv.second;
 +        const Tensor* b = adapter.find(base + ".lora_b");
@@ -148,11 +491,17 @@ index 7a00761af..1a26b9cfd 100644
 +        if (it == tensors_.end())
 +            throw std::runtime_error("apply_lora: adapter names '" + base + "', the model has no such tensor");
 +        Tensor& t = it->second;
-+        if (base == "token_embd.weight" || base == "output.weight" ||
++        if (base == "token_embd.weight" || base == "per_layer_token_embd.weight" || base == "output.weight" ||
 +            (base.size() >= 12 && base.compare(base.size() - 12, 12, "_exps.weight") == 0))
 +            throw std::runtime_error("apply_lora: '" + base + "' is frozen (embeddings are stored transposed, experts stay as they are)");
-+        if (t.type != T_Q8_0 && t.type != T_F32)
-+            throw std::runtime_error("apply_lora: '" + base + "' is ggml type " + std::to_string(t.type) + " at load, only Q8_0 and F32 fold");
++        uint32_t type = t.type;
++        if (for_export_ && iq_experts_) {
++            const uint32_t want = conv::wanted_type(t.name);
++            if (t.type == T_Q2_0) type = T_Q4_0;
++            else if (want != 0xFFFFFFFFu) type = want;
++        }
++        if (type != T_Q8_0 && type != T_F32)
++            throw std::runtime_error("apply_lora: '" + base + "' is ggml type " + std::to_string(type) + " at load, only Q8_0 and F32 fold");
 +        // the fold below is a 2D operation (n_in x n_out); a genuinely 4D tensor (ne[2] or ne[3] > 1) would be
 +        // half-covered by n = n_in * n_out and written back corrupted — refuse instead (review finding W2)
 +        if (t.ne[2] > 1 || t.ne[3] > 1 || a->ne[2] > 1 || a->ne[3] > 1 || b->ne[2] > 1 || b->ne[3] > 1)
@@ -162,9 +511,59 @@ index 7a00761af..1a26b9cfd 100644
 +            throw std::runtime_error("apply_lora: shape mismatch on '" + base + "' (model " + std::to_string(n_in) + "x" +
 +                                     std::to_string(n_out) + ", adapter " + std::to_string(a->ne[0]) + "x" + std::to_string(a->ne[1]) +
 +                                     " / " + std::to_string(b->ne[0]) + "x" + std::to_string(b->ne[1]) + ")");
-+        const size_t n = (size_t) n_in * (size_t) n_out;
++        if (type == T_Q8_0 && n_in % 32)
++            throw std::runtime_error("apply_lora: Q8_0 row is not a whole block: " + base);
++        if (alpha / (float) r == 0.f)
++            throw std::runtime_error("apply_lora: scale underflows F32: " + base);
++        for (const Tensor* v : {a, b}) {
++            if (reinterpret_cast<uintptr_t>(v->data) % alignof(float))
++                throw std::runtime_error("apply_lora: unaligned F32 adapter tensor " + v->name);
++            const float* values = (const float*) v->data;
++            for (size_t i = 0; i < v->nbytes / sizeof(float); ++i)
++                if (!std::isfinite(values[i])) throw std::runtime_error("apply_lora: non-finite adapter value in " + v->name);
++        }
++        folds.push_back({&t, a, b, type});
++    }
++    if (folds.empty()) throw std::runtime_error("apply_lora: no LoRA tensor pairs");
++    // Validate all tensor pairs before changing any weights. Stage replacements until the fold succeeds.
++    std::vector<Tensor> replacements;
++    replacements.reserve(folds.size());
++    for (const Fold& fold : folds) {
++        Tensor t = *fold.target;
++        const Tensor* a = fold.a;
++        const Tensor* b = fold.b;
++        const int64_t n_in = t.ne[0], n_out = t.ne[1], r = a->ne[1];
++        size_t n;
++        if (__builtin_mul_overflow((size_t) n_in, (size_t) n_out, &n) || n > SIZE_MAX / sizeof(float))
++            throw std::runtime_error("apply_lora: tensor size overflow: " + t.name);
++        auto check_values = [&](const std::vector<float>& values, bool q8) {
++            for (float v : values) {
++                if (!std::isfinite(v) || (q8 && std::fabs(v) > 65504.f * 127.f))
++                    throw std::runtime_error("apply_lora: non-finite or out-of-range weight: " + t.name);
++            }
++            // Avoid an overflowing reciprocal inside the reference Q8_0 quantizer on extreme subnormal blocks.
++            if (q8) for (size_t j = 0; j < values.size(); j += 32) {
++                float amax = 0.f;
++                for (size_t k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(values[j + k]));
++                const float d = amax / 127.f;
++                if (d != 0.f && !std::isfinite(1.f / d))
++                    throw std::runtime_error("apply_lora: Q8_0 scale underflow: " + t.name);
++            }
++        };
++        // Mirror convert_small_tensors for this named target only, including its initial Q8_0 rounding.
++        // Validate the dequantized input before any quantization can hide a non-finite source weight.
 +        std::vector<float> f(n);
 +        conv::dequantize(t.type, t.data, n, f.data());
++        check_values(f, fold.type == T_Q8_0);
++        if (t.type != fold.type) {
++            if (fold.type == T_Q8_0) {
++                std::vector<uint8_t> converted(n / 32 * 34);
++                conv::quantize_q8_0(f.data(), n, converted.data());
++                conv::dequantize(T_Q8_0, converted.data(), n, f.data());
++            }
++            t.type = fold.type;
++            ++converted_;
++        }
 +        const float scale = alpha / (float) r;
 +        const float* fa = (const float*) a->data;
 +        const float* fb = (const float*) b->data;
@@ -177,6 +576,7 @@ index 7a00761af..1a26b9cfd 100644
 +                for (int64_t i = 0; i < n_in; ++i) wr[i] += bv * ar[i];
 +            }
 +        }
++        check_values(f, t.type == T_Q8_0);
 +        owned_.emplace_back();
 +        std::vector<uint8_t>& out = owned_.back();
 +        if (t.type == T_F32) {
@@ -191,29 +591,39 @@ index 7a00761af..1a26b9cfd 100644
 +        t.nbytes = out.size();
 +        t.shard = -1;
 +        t.offset = 0;
-+        ++applied;
++        replacements.push_back(std::move(t));
 +    }
-+    return applied;
++    for (size_t i = 0; i < folds.size(); ++i) *folds[i].target = std::move(replacements[i]);
++    return (int) folds.size();
 +}
 +
  }  // namespace fnx
 diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
-index 88d0dc335..ed80477a9 100644
+index 88d0dc335..13f74d8ac 100644
 --- a/engine/src/split/src/gguf.hpp
 +++ b/engine/src/split/src/gguf.hpp
-@@ -66,6 +66,19 @@ public:
+@@ -47,7 +47,8 @@ struct Tensor {
+ 
+ class Gguf {
+ public:
+-    explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
++    // Export mode preserves original tensors and typed metadata; inference keeps its normal conversion policy.
++    explicit Gguf(const std::string& first_shard, bool for_export = false);
+     ~Gguf();
+     const Tensor& t(const std::string& name) const;          // throws when missing
+     const Tensor* find(const std::string& name) const;
+@@ -66,6 +67,18 @@ public:
  #endif
      const std::map<std::string, Tensor>& tensors() const { return tensors_; }
      int shards() const { return (int) maps_.size(); }
 +    // LoRA at load: fold a llama.cpp GGUF adapter (its tensors are "<model tensor>.lora_a/.lora_b", F32, with the
-+    // rank in ne[1] of A and alpha in adapter.lora.alpha) into this model's dense tensors, after the load-time
-+    // conversion: a Q8_0 tensor is dequantized, gets (alpha / r) * B @ A added, and is requantized to Q8_0; an
++    // rank in ne[1] of A and positive finite alpha in adapter.lora.alpha) into dense tensors after the normal
++    // load-time conversion (in export mode only the named targets are converted): a Q8_0 tensor is dequantized, gets (alpha / r) * B @ A added, and is requantized to Q8_0; an
 +    // F32 tensor gets the delta added directly. The routed experts are frozen: an adapter naming one is refused,
 +    // as are the embeddings (their LoRA is stored transposed in llama.cpp's format). Returns the tensor count folded.
 +    int apply_lora(const Gguf& adapter);
-+    // write the model as one GGUF file: every KV as read, every tensor in the form it now has (so tensors that
-+    // apply_lora folded or convert_small_tensors re-quantized are written in their converted form, the rest byte
-+    // for byte as the mapping holds them). The engine reads such a file with --native like any other.
++    // Export-mode only: write one GGUF without replacing an existing path. Preserve original metadata
++    // (except split bookkeeping and explicit overrides), tensor rank, and untouched tensor bytes.
 +    int write_gguf(const std::string& path) const;
 +    // overwrite (or add) one string KV before write_gguf: a folded model gets its own general.name so the
 +    // engine's name check (0.1.66) can tell a dream version apart from the base it was folded from
@@ -221,24 +631,34 @@ index 88d0dc335..ed80477a9 100644
      bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
      int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
      const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
-@@ -89,9 +102,7 @@ private:
-     std::map<std::string, double> floats_;
-     std::map<std::string, std::vector<int64_t>> int_arrays_;
-     std::map<std::string, std::string> strs_;
--#if FNX_27B
--    std::map<std::string, std::vector<std::string>> str_arrays_;
--#endif
-+    std::map<std::string, std::vector<std::string>> str_arrays_;   // kept unconditionally: write_gguf must restore tokenizer tokens/merges/tags
+@@ -92,11 +105,20 @@ private:
+ #if FNX_27B
+     std::map<std::string, std::vector<std::string>> str_arrays_;
+ #endif
++    struct RawKv { const uint8_t* data; size_t size; };  // raw type + value in a read-only mapping
++    bool for_export_ = false;
++    std::map<std::string, RawKv> raw_kvs_;
++    std::map<std::string, std::string> export_strings_;
++    uint64_t export_align_ = 32;
++    int expected_shards_ = 1;
++    uint64_t expected_tensors_ = 0;
++    bool expected_tensors_set_ = false;
      std::set<std::string> keys_;
      std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
      int converted_ = 0;
+     bool iq_experts_ = false;
+     void load_shard(const std::string& path, bool meta);
++    void close_maps() noexcept;
+     void convert_small_tensors();
+ };
+ 
 diff --git a/engine/src/split/tools/lora_check.cpp b/engine/src/split/tools/lora_check.cpp
 new file mode 100644
-index 000000000..87e91d5af
+index 000000000..f96921635
 --- /dev/null
 +++ b/engine/src/split/tools/lora_check.cpp
-@@ -0,0 +1,47 @@
-+// lora_check BASE.gguf ADAPTER.gguf OUT_DIR [name ...]: fold the llama.cpp adapter into the base model with the
+@@ -0,0 +1,59 @@
++// lora_check BASE.gguf ADAPTER.gguf|- OUT_DIR [name ...]: fold the llama.cpp adapter into the base model with the
 +// engine's own loader (Gguf::apply_lora), then write every folded tensor's values as float32 to OUT_DIR/<name>.f32
 +// and print "name type_after nbytes". tests/split/lora_synth.py compares those bytes with its own numpy fold of
 +// the same files: the C++ and the Python path must agree bit for bit. CPU only.
@@ -252,31 +672,43 @@ index 000000000..87e91d5af
 +
 +int main(int argc, char** argv) {
 +    if (argc < 4) {
-+        std::fprintf(stderr, "usage: lora_check BASE.gguf ADAPTER.gguf OUT_DIR [name ...]\n");
++        std::fprintf(stderr, "usage: lora_check BASE.gguf ADAPTER.gguf|- OUT_DIR [name ...] (use - with explicit names to inspect unfused weights)\n");
 +        return 2;
 +    }
 +    try {
++        // Use the ordinary engine loader so the diagnostic reflects the actual inference weights.
 +        fnx::Gguf base(argv[1]);
-+        fnx::Gguf ad(argv[2]);
-+        const int n = base.apply_lora(ad);
-+        std::printf("folded %d tensors\n", n);
 +        std::vector<std::string> names;
 +        for (int i = 4; i < argc; ++i) names.push_back(argv[i]);
-+        if (names.empty())
-+            for (const auto& kv : ad.tensors())
-+                if (kv.first.size() > 7 && kv.first.compare(kv.first.size() - 7, 7, ".lora_a") == 0)
-+                    names.push_back(kv.first.substr(0, kv.first.size() - 7));
++        if (std::string(argv[2]) == "-") {
++            if (names.empty()) throw std::runtime_error("unfused inspection requires explicit tensor names");
++            std::printf("no adapter applied; inspecting engine-loaded weights\n");
++        } else {
++            fnx::Gguf ad(argv[2], true);
++            const int n = base.apply_lora(ad);
++            std::printf("folded %d tensors\n", n);
++            if (names.empty())
++                for (const auto& kv : ad.tensors())
++                    if (kv.first.size() > 7 && kv.first.compare(kv.first.size() - 7, 7, ".lora_a") == 0)
++                        names.push_back(kv.first.substr(0, kv.first.size() - 7));
++        }
 +        for (const std::string& nm : names) {
 +            const fnx::Tensor& t = base.t(nm);
 +            size_t cnt = 1;
 +            for (int d = 0; d < 4; ++d) cnt *= (size_t) t.ne[d];
 +            std::vector<float> f(cnt);
 +            fnx::conv::dequantize(t.type, t.data, cnt, f.data());
++            if (nm.empty() || nm.find_first_of("/\\:") != std::string::npos || nm == "." || nm == "..")
++                throw std::runtime_error("unsafe tensor dump name: " + nm);
 +            const std::string path = std::string(argv[3]) + "/" + nm + ".f32";
-+            FILE* fp = std::fopen(path.c_str(), "wb");
-+            if (!fp) throw std::runtime_error("cannot write " + path);
-+            std::fwrite(f.data(), 4, cnt, fp);
-+            std::fclose(fp);
++            FILE* fp = std::fopen(path.c_str(), "wbx");
++            if (!fp) throw std::runtime_error("cannot create new dump " + path);
++            const bool wrote = std::fwrite(f.data(), 4, cnt, fp) == cnt;
++            const bool closed = std::fclose(fp) == 0;
++            if (!wrote || !closed) {
++                std::remove(path.c_str());
++                throw std::runtime_error("cannot finish dump " + path);
++            }
 +            std::printf("%s %u %zu\n", nm.c_str(), t.type, t.nbytes);
 +        }
 +    } catch (const std::exception& e) {
@@ -287,10 +719,10 @@ index 000000000..87e91d5af
 +}
 diff --git a/engine/src/split/tools/lora_gguf_patch.cpp b/engine/src/split/tools/lora_gguf_patch.cpp
 new file mode 100644
-index 000000000..85d42bcc7
+index 000000000..25398f3e5
 --- /dev/null
 +++ b/engine/src/split/tools/lora_gguf_patch.cpp
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,38 @@
 +// LoRA-at-load patch tool for native Strata models (Spike B, 23.11.2026): reads a native GGUF (or the first
 +// shard of a "-0000N-of-0000M" set), folds a llama.cpp GGUF LoRA adapter into the dense tensors with
 +// Gguf::apply_lora, and writes the result as one GGUF file the engine serves with --native. The routed experts
@@ -302,15 +734,19 @@ index 000000000..85d42bcc7
 +#include "gguf.hpp"
 +
 +#include <cstdio>
++#include <filesystem>
++#include <stdexcept>
 +#include <string>
 +
 +int main(int argc, char** argv) {
-+    if (argc < 4) { std::fprintf(stderr, "usage: lora_gguf_patch NATIVE_FIRST_SHARD ADAPTER.gguf OUT.gguf [MODEL_NAME]\n"); return 2; }
++    if (argc < 4 || argc > 5) { std::fprintf(stderr, "usage: lora_gguf_patch NATIVE_FIRST_SHARD ADAPTER.gguf OUT.gguf [MODEL_NAME]\n"); return 2; }
 +    try {
-+        fnx::Gguf base(argv[1]);
-+        std::fprintf(stderr, "lora_gguf_patch: base has %zu tensors, %d converted at load\n",
-+                     base.tensors().size(), base.converted());
-+        fnx::Gguf ad(argv[2]);
++        if (std::filesystem::symlink_status(argv[3]).type() != std::filesystem::file_type::not_found)
++            throw std::runtime_error("output already exists (will not overwrite): " + std::string(argv[3]));
++        fnx::Gguf base(argv[1], true);
++        std::fprintf(stderr, "lora_gguf_patch: base has %zu tensors; preserving untouched original bytes\n",
++                     base.tensors().size());
++        fnx::Gguf ad(argv[2], true);
 +        const int folded = base.apply_lora(ad);
 +        std::fprintf(stderr, "lora_gguf_patch: folded %d tensors\n", folded);
 +        if (argc > 4) {
@@ -325,12 +761,371 @@ index 000000000..85d42bcc7
 +        return 1;
 +    }
 +}
+diff --git a/engine/tests/split/lora_hardening.py b/engine/tests/split/lora_hardening.py
+new file mode 100644
+index 000000000..e3b793e6a
+--- /dev/null
++++ b/engine/tests/split/lora_hardening.py
+@@ -0,0 +1,353 @@
++# /// script
++# requires-python = ">=3.12"
++# dependencies = ["numpy"]
++# ///
++"""Independent byte-level GGUF export tests, including malformed inputs and no-clobber publication.
++
++Usage: uv run engine/tests/split/lora_hardening.py engine/build-tools/lora_gguf_patch
++The sibling lora_check tool, if present, also verifies the ordinary inference loader's weights.
++"""
++import math
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++import numpy as np
++
++from lora_synth import dequant_q8, fold, q8_blocks
++
++SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
++           10: "Q", 11: "q", 12: "d"}
++TYPES = {0: (1, 4), 1: (1, 2), 8: (32, 34), 21: (256, 110), 30: (1, 2), 42: (64, 18)}
++
++
++def string(s):
++    raw = s.encode() if isinstance(s, str) else s
++    return struct.pack("<Q", len(raw)) + raw
++
++
++def scalar(t, v):
++    return string(v) if t == 8 else struct.pack("<" + SCALARS[t], v)
++
++
++def kv(name, t, value):
++    if t == 9:
++        et, values = value
++        payload = struct.pack("<IQ", et, len(values)) + b"".join(scalar(et, v) for v in values)
++    else:
++        payload = scalar(t, value)
++    return name, struct.pack("<I", t) + payload
++
++
++def gguf(meta, tensors, align=32, version=3, offsets=None):
++    """Independent fixture builder. Explicit offsets are for malformed header tests only."""
++    header = bytearray(b"GGUF" + struct.pack("<IQQ", version, len(tensors), len(meta)))
++    for key, raw in meta:
++        header += string(key) + raw
++    payload = bytearray()
++    for i, (name, dims, ty, data) in enumerate(tensors):
++        offset = len(payload) if offsets is None else offsets[i]
++        header += string(name) + struct.pack("<I", len(dims))
++        header += struct.pack("<" + "Q" * len(dims), *dims) + struct.pack("<IQ", ty, offset)
++        payload += data + bytes((-len(data)) % align)
++    return bytes(header + bytes((-len(header)) % align) + payload)
++
++
++def parse(raw):
++    """Read exact typed metadata and tensor data, independently of the C++ implementation."""
++    assert raw[:4] == b"GGUF"
++    version, nt, nk = struct.unpack_from("<IQQ", raw, 4)
++    assert version == 3
++    pos = 24
++
++    def get(fmt):
++        nonlocal pos
++        size = struct.calcsize("<" + fmt)
++        val = struct.unpack_from("<" + fmt, raw, pos)[0]
++        pos += size
++        return val
++
++    def get_string():
++        nonlocal pos
++        size = get("Q")
++        val = raw[pos:pos + size]
++        assert len(val) == size
++        pos += size
++        return val
++
++    def get_value(t):
++        return get_string() if t == 8 else get(SCALARS[t])
++
++    meta = {}
++    align = 32
++    for _ in range(nk):
++        key = get_string().decode()
++        start = pos
++        ty = get("I")
++        if ty == 9:
++            et, n = get("I"), get("Q")
++            for _ in range(n):
++                get_value(et)
++        else:
++            value = get_value(ty)
++            if key == "general.alignment":
++                align = value
++        assert key not in meta
++        meta[key] = raw[start:pos]
++    infos = {}
++    for _ in range(nt):
++        name = get_string().decode()
++        dims = tuple(get("Q") for _ in range(get("I")))
++        ty, off = get("I"), get("Q")
++        assert name not in infos and off % align == 0
++        infos[name] = (dims, ty, off)
++    data_start = pos + (-pos) % align
++    tensors = {}
++    for name, (dims, ty, off) in infos.items():
++        block, size = TYPES[ty]
++        assert dims[0] % block == 0
++        n = math.prod(dims) // block * size
++        payload = raw[data_start + off:data_start + off + n]
++        assert len(payload) == n
++        tensors[name] = (dims, ty, payload)
++    return meta, tensors
++
++
++def run_tests(tool, check_tool=None):
++    tool = str(Path(tool).resolve())
++    if check_tool is None:
++        check_tool = Path(tool).with_name("lora_check")
++    check_tool = Path(check_tool).resolve()
++    checks = 0
++
++    def passed(label):
++        nonlocal checks
++        checks += 1
++        print("OK hardening:", label, flush=True)
++
++    with tempfile.TemporaryDirectory(prefix="lora_hardening_") as d:
++        tmp = Path(d)
++        rng = np.random.default_rng(42)
++        target = "blk.0.attn_q.weight"
++        router = "blk.0.ffn_gate_inp.weight"
++        other = "blk.0.attn_k.weight"
++        q2 = "blk.0.ffn_down_exps.weight"
++        iq = "blk.0.ffn_gate_exps.weight"
++        norm = "blk.0.attn_norm.weight"
++        emb = "per_layer_token_embd.weight"
++        w = rng.normal(0, .3, 128).astype("<f2")
++        w_router = rng.normal(0, .3, 128).astype("<f4")
++        router_bf16 = (w_router.view("<u4") >> 16).astype("<u2")
++        base_tensors = [
++            (target, (64, 2, 1), 1, w.tobytes()),
++            (other, (64, 2, 1, 1), 1, rng.normal(0, .2, 128).astype("<f2").tobytes()),
++            (router, (64, 2, 1, 1), 30, router_bf16.tobytes()),
++            (q2, (64, 1, 1), 42, struct.pack("<e", .125) + bytes(range(16))),
++            (iq, (256, 1, 1), 21, bytes(range(110))),
++            (norm, (64,), 0, np.ones(64, dtype="<f4").tobytes()),
++            (emb, (64, 2), 0, np.ones(128, dtype="<f4").tobytes()),
++        ]
++        arch = kv("general.architecture", 8, "qwen4exp")
++        # Every legal scalar kind, and every legal flat array element kind, including exact uint64,
++        # float64 and float32 arrays (also preserve NaN payloads, not just decoded numerical values).
++        values = {0: 253, 1: -13, 2: 65531, 3: -1234, 4: 2**32-1, 5: -123456,
++                  6: .125, 7: True, 8: "abc", 10: 2**64-3, 11: -2**55, 12: 1.23456789012345}
++        typed = [kv(f"test.scalar.{t}", t, v) for t, v in values.items()]
++        typed += [kv(f"test.array.{t}", 9, (t, [v, v])) for t, v in values.items()]
++        typed += [kv("test.empty", 9, (12, [])),
++                  ("tokenizer.ggml.scores", struct.pack("<IIQIII", 9, 6, 3, 0x7FC12345, 0x80000000, 0x3F800000))]
++        meta1 = [arch, kv("general.name", 8, "base"), kv("general.alignment", 4, 64)] + typed
++        meta2 = [arch, kv("general.alignment", 4, 32), kv("test.second_shard", 9, (8, ["one", "two"]))]
++
++        def split_meta(index, count=2, total=len(base_tensors)):
++            return [kv("split.no", 2, index), kv("split.count", 2, count), kv("split.tensors.count", 5, total)]
++
++        shard1 = tmp / "mixed-00001-of-00002.gguf"
++        shard2 = tmp / "mixed-00002-of-00002.gguf"
++        raw1 = gguf(meta1 + split_meta(0), base_tensors[:3], align=64)
++        raw2 = gguf(meta2 + split_meta(1), base_tensors[3:])
++        shard1.write_bytes(raw1)
++        shard2.write_bytes(raw2)
++        adapter_path = tmp / "adapter.gguf"
++        out = tmp / "folded.gguf"
++        adapter_meta = [arch, kv("general.type", 8, "adapter"), kv("adapter.type", 8, "lora")]
++        alpha = kv("adapter.lora.alpha", 6, 4.)
++        a = rng.normal(0, .1, 128).astype("<f4")
++        b = rng.normal(0, .1, 4).astype("<f4")
++        ar = rng.normal(0, .1, 128).astype("<f4")
++        br = rng.normal(0, .1, 4).astype("<f4")
++
++        def pair(name, aa=a, bb=b):
++            return [(name + ".lora_a", (64, 2), 0, aa.tobytes()),
++                    (name + ".lora_b", (2, 2), 0, bb.tobytes())]
++
++        pairs = pair(target) + pair(router, ar, br)
++        adapter_raw = gguf(adapter_meta + [alpha], pairs)
++        adapter_path.write_bytes(adapter_raw)
++
++        def command(base=shard1, adapter=adapter_path, dest=out, name=None):
++            args = [tool, str(base), str(adapter), str(dest)]
++            if name is not None:
++                args.append(name)
++            return args
++
++        def invoke(*args, **kwargs):
++            return subprocess.run(*args, capture_output=True, text=True, **kwargs)
++
++        def must_fail(label, args, expected=None, dest=None, **kwargs):
++            result = invoke(args, **kwargs)
++            assert result.returncode != 0, (label, "unexpected success", result.stdout)
++            if expected:
++                assert expected in result.stderr, (label, result.stderr)
++            if dest is not None:
++                assert not os.path.lexists(dest), (label, "partial final output")
++                assert not list(tmp.glob(dest.name + ".tmp.*")), (label, "temporary file left behind")
++            passed(label)
++
++        res = invoke(command(name="folded-test"))
++        assert res.returncode == 0, res.stderr
++        metadata, tensors = parse(out.read_bytes())
++        expected = dict(meta1 + [meta2[-1]])
++        expected["general.name"] = kv("general.name", 8, "folded-test")[1]
++        assert metadata == expected, ("metadata differs", metadata.keys() ^ expected.keys())
++        passed("two shards, all scalar/array types, exact metadata, name override, split keys removed")
++        assert set(tensors) == {t[0] for t in base_tensors}
++        for name, dims, ty, data in base_tensors:
++            if name not in (target, router):
++                assert tensors[name] == (dims, ty, data), name
++        assert tensors[target][:2] == ((64, 2, 1), 8)
++        assert tensors[router][:2] == ((64, 2, 1, 1), 0)
++        passed("untouched F16, IQ3_S, Q2_0, F32 tensors and original ranks preserved byte for byte")
++        want_q = q8_blocks(fold(dequant_q8(q8_blocks(w.astype(np.float32))), 2, 64, a, b, 2, 4.))
++        want_r = fold((router_bf16.astype("<u4") << 16).view("<f4"), 2, 64, ar, br, 2, 4.).tobytes()
++        assert tensors[target][2] == want_q and tensors[router][2] == want_r
++        passed("target-only F16->Q8_0 and BF16->F32 fold matches independent arithmetic")
++        assert shard1.read_bytes() == raw1 and shard2.read_bytes() == raw2 and adapter_path.read_bytes() == adapter_raw
++        assert not list(tmp.glob("*.tmp.*"))
++        passed("successful export leaves sources unchanged and no temporary files")
++
++        if check_tool.is_file():
++            dirs = [tmp / n for n in ("folded_reference", "readback", "original_reference")]
++            for p in dirs:
++                p.mkdir()
++            names = [target, router, other, q2]
++            for base, ad, dest in [(shard1, adapter_path, dirs[0]), (out, "-", dirs[1]), (shard1, "-", dirs[2])]:
++                res = invoke([str(check_tool), str(base), str(ad), str(dest), *names])
++                assert res.returncode == 0, res.stderr
++            for name in names:
++                assert (dirs[0] / (name + ".f32")).read_bytes() == (dirs[1] / (name + ".f32")).read_bytes(), name
++            for name in [other, q2]:
++                assert (dirs[2] / (name + ".f32")).read_bytes() == (dirs[1] / (name + ".f32")).read_bytes(), name
++            passed("ordinary engine loader reloads merged file with the same folded and untouched values")
++            must_fail("diagnostic refuses existing dump", [str(check_tool), str(out), "-", str(dirs[1]), target], "cannot create new dump")
++        else:
++            print("SKIP hardening: sibling lora_check missing (ordinary-loader readback)", flush=True)
++
++        before = out.read_bytes()
++        for label, dest in [("existing output", out), ("first source shard", shard1), ("second source shard", shard2), ("adapter input", adapter_path)]:
++            must_fail("no overwrite: " + label, command(dest=dest), "output already exists")
++        if os.name == "posix":
++            alias = tmp / "hardlink.gguf"
++            os.link(shard1, alias)
++            must_fail("no overwrite through hard link", command(dest=alias), "output already exists")
++            alias = tmp / "symlink.gguf"
++            alias.symlink_to(shard1)
++            must_fail("no overwrite through symlink", command(dest=alias), "output already exists")
++            dangling = tmp / "dangling.gguf"
++            dangling.symlink_to(tmp / "nonexistent.gguf")
++            must_fail("no overwrite through dangling symlink", command(dest=dangling), "output already exists")
++            assert dangling.is_symlink() and not (tmp / "nonexistent.gguf").exists()
++        assert shard1.read_bytes() == raw1 and shard2.read_bytes() == raw2 and adapter_path.read_bytes() == adapter_raw and out.read_bytes() == before
++        passed("all existing paths and source bytes survived refusal")
++
++        failure_dest = tmp / "rejected.gguf"
++        bad_ad = tmp / "bad_adapter.gguf"
++        for label, m, ts, expected_msg in [
++            ("missing alpha", adapter_meta, pairs, "missing numeric"),
++            ("zero alpha", adapter_meta + [kv("adapter.lora.alpha", 6, 0.)], pairs, "finite and positive"),
++            ("negative alpha", adapter_meta + [kv("adapter.lora.alpha", 6, -1.)], pairs, "finite and positive"),
++            ("NaN alpha", adapter_meta + [kv("adapter.lora.alpha", 6, float("nan"))], pairs, "finite and positive"),
++            ("infinite alpha", adapter_meta + [kv("adapter.lora.alpha", 12, float("inf"))], pairs, "finite and positive"),
++            ("alpha too large for F32", adapter_meta + [kv("adapter.lora.alpha", 12, 1e100)], pairs, "finite and positive"),
++            ("alpha underflow", adapter_meta + [kv("adapter.lora.alpha", 12, 1e-100)], pairs, "underflows"),
++            ("bool alpha", adapter_meta + [kv("adapter.lora.alpha", 7, True)], pairs, "numeric scalar"),
++            ("array alpha", adapter_meta + [kv("adapter.lora.alpha", 9, (4, [1]))], pairs, "numeric scalar"),
++            ("empty adapter", adapter_meta + [alpha], [], "no LoRA tensor pairs"),
++            ("orphan A", adapter_meta + [alpha], pairs[:1], "no lora_b"),
++            ("orphan B", adapter_meta + [alpha], pairs[1:2], "no lora_a"),
++            ("unknown adapter tensor", adapter_meta + [alpha], pairs + [("unused", (1,), 0, bytes(4))], "unsupported adapter tensor"),
++            ("unknown target", adapter_meta + [alpha], pair("missing.weight"), "no such tensor"),
++            ("frozen embedding", adapter_meta + [alpha], pair(emb), "frozen"),
++            ("frozen expert", adapter_meta + [alpha], pair(q2), "frozen"),
++            ("F16 adapter unsupported", adapter_meta + [alpha], [(pairs[0][0], (64, 2), 1, a.astype("<f2").tobytes()), pairs[1]], "not F32"),
++            ("architecture mismatch", [kv("general.architecture", 8, "wrong")] + adapter_meta[1:] + [alpha], pairs, "architecture mismatch"),
++            ("non-finite adapter data", adapter_meta + [alpha], pair(target, np.full(128, np.nan, dtype="<f4"), b), "non-finite adapter value"),
++            ("non-finite folded weight", adapter_meta + [alpha], pair(router, np.full(128, 1e30, dtype="<f4"), np.full(4, 1e30, dtype="<f4")), "non-finite or out-of-range weight"),
++            ("Q8_0 range overflow", adapter_meta + [alpha], pair(target, np.full(128, 1e6, dtype="<f4"), np.full(4, 1e6, dtype="<f4")), "non-finite or out-of-range weight"),
++        ]:
++            bad_ad.write_bytes(gguf(m, ts))
++            must_fail(label, command(adapter=bad_ad, dest=failure_dest), expected_msg, failure_dest)
++
++        malformed = tmp / "malformed.gguf"
++        for label, raw, msg in [
++            ("wrong GGUF version", gguf([arch], base_tensors, version=2), "GGUF v3"),
++            ("duplicate metadata", gguf([arch, arch], base_tensors), "duplicate metadata key"),
++            ("truncated array", b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + string("x") + struct.pack("<IIQ", 9, 12, 2**64-1), "truncated array"),
++            ("duplicate tensor", gguf([arch], [base_tensors[0], base_tensors[0]]), "duplicate tensor"),
++            ("overlapping payloads", gguf([arch], [base_tensors[0], base_tensors[1]], offsets=[0, 0]), "overlapping tensor"),
++            ("misaligned payload", gguf([arch], base_tensors, offsets=[1] + [0] * (len(base_tensors)-1)), "invalid tensor block size or alignment"),
++            ("incomplete quantized row", gguf([arch], [("bad", (31, 32), 8, bytes(31*34))]), "invalid tensor block size or alignment"),
++            ("renamed incomplete shard", gguf([arch] + split_meta(0), base_tensors[:3]), "split.count does not match"),
++            ("non-finite base target", gguf([arch], [(target, (64, 2), 0, np.full(128, np.nan, dtype="<f4").tobytes())]), "non-finite or out-of-range weight"),
++        ]:
++            malformed.write_bytes(raw)
++            bad = adapter_path
++            if label == "non-finite base target":
++                bad_ad.write_bytes(gguf(adapter_meta + [alpha], pair(target)))
++                bad = bad_ad
++            must_fail(label, command(base=malformed, adapter=bad, dest=failure_dest), msg, failure_dest)
++
++        # Alter only the second shard and verify that inconsistent sets never create a final output.
++        for label, metadata2, ts2, msg in [
++            ("wrong shard index", meta2 + split_meta(0), base_tensors[3:], "split.no does not match"),
++            ("wrong shard count", meta2 + split_meta(1, count=3), base_tensors[3:], "split.count does not match"),
++            ("wrong total tensor count", meta2 + split_meta(1, total=999), base_tensors[3:], "inconsistent split.tensors.count"),
++            ("duplicate tensor across shards", meta2 + split_meta(1), base_tensors[3:] + [base_tensors[0]], "duplicate tensor"),
++            ("conflicting shard metadata", [kv("general.architecture", 8, "other")] + meta2[1:] + split_meta(1), base_tensors[3:], "conflicting metadata"),
++        ]:
++            shard2.write_bytes(gguf(metadata2, ts2))
++            must_fail(label, command(dest=failure_dest), msg, failure_dest)
++        shard2.unlink()
++        must_fail("missing shard", command(dest=failure_dest), "cannot open", failure_dest)
++        shard2.write_bytes(raw2)
++        shard_dest = tmp / "output-00001-of-00002.gguf"
++        must_fail("output must have a single-file name", command(dest=shard_dest), "single-file output name", shard_dest)
++
++        if sys.platform.startswith("linux"):
++            import resource
++            import signal
++
++            def limit_output():
++                signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
++                resource.setrlimit(resource.RLIMIT_FSIZE, (512, 512))
++
++            must_fail("injected file-size limit (write/flush failure cleans temporary file)",
++                      command(dest=failure_dest), "write_gguf:", failure_dest, preexec_fn=limit_output)
++
++        race = tmp / "race.gguf"
++        procs = [subprocess.Popen(command(dest=race), stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
++        for proc in procs:
++            proc.communicate(timeout=30)
++        assert sum(proc.returncode == 0 for proc in procs) == 1
++        assert parse(race.read_bytes())[1] == tensors
++        assert not list(tmp.glob("*.tmp.*"))
++        passed("two writers, exactly one complete result, no clobber")
++        assert shard1.read_bytes() == raw1 and shard2.read_bytes() == raw2 and adapter_path.read_bytes() == adapter_raw
++    print(f"HARDENING RESULT: ALL OK ({checks} checks)")
++
++
++if __name__ == "__main__":
++    run_tests(sys.argv[1])
 diff --git a/engine/tests/split/lora_roundtrip.py b/engine/tests/split/lora_roundtrip.py
 new file mode 100644
-index 000000000..11129f81a
+index 000000000..53b4e6dc4
 --- /dev/null
 +++ b/engine/tests/split/lora_roundtrip.py
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,184 @@
 +# /// script
 +# requires-python = ">=3.12"
 +# dependencies = ["numpy"]
@@ -438,7 +1233,7 @@ index 000000000..11129f81a
 +    a_k = np.float32(rng.normal(0, 0.1, (r, 64)))
 +    b_k = np.float32(rng.normal(0, 0.1, (8, r)))
 +    adapter = gguf_bytes(
-+        [("general.architecture", GG_STRING, "adapter"), ("general.type", GG_STRING, "adapter"),
++        [("general.architecture", GG_STRING, "qwen4exp"), ("general.type", GG_STRING, "adapter"),
 +         ("adapter.type", GG_STRING, "lora"), ("adapter.lora.alpha", GG_F32, alpha)],
 +        [("blk.0.attn_q.weight.lora_a", [64, r], T_F32, a_q.tobytes()),
 +         ("blk.0.attn_q.weight.lora_b", [r, 8], T_F32, b_q.tobytes()),
@@ -510,7 +1305,11 @@ index 000000000..11129f81a
 +
 +
 +if __name__ == "__main__":
-+    sys.exit(main())
++    rc = main()
++    if rc == 0:
++        from lora_hardening import run_tests
++        run_tests(sys.argv[1])
++    sys.exit(rc)
 diff --git a/engine/tests/split/lora_synth.py b/engine/tests/split/lora_synth.py
 new file mode 100644
 index 000000000..54db0e219
